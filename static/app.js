@@ -1873,7 +1873,7 @@ function viewPurchases() {
   } else if (!filteredPurchases.length) {
     listHtml = '<div class="empty">無符合搜尋或篩選的進貨紀錄</div>';
   } else {
-    listHtml = filteredPurchases.map(p => {
+    const purchaseCard = p => {
       const nTrial = D.units.filter(u => u.purchase_id === p.id && u.status === 'trial').length;
       return `<div class="card row" onclick="openPurchaseEditForm(${p.id})" style="cursor:pointer">
         <div class="grow">
@@ -1882,6 +1882,18 @@ function viewPurchases() {
         </div>
         <div class="amount">${fmt(p.total)}</div>
       </div>`;
+    };
+    const byMonth = {};
+    filteredPurchases.forEach(p => {
+      const ym = p.date.slice(0, 7);
+      byMonth[ym] = byMonth[ym] || [];
+      byMonth[ym].push(p);
+    });
+    listHtml = Object.keys(byMonth).sort().reverse().map(ym => {
+      const monthPurchases = byMonth[ym];
+      const total = monthPurchases.reduce((a, p) => a + p.total, 0);
+      const qty = monthPurchases.reduce((a, p) => a + p.qty, 0);
+      return `<h2 class="section">${ym}　進貨 ${fmt(total)}｜${qty} 台</h2>` + monthPurchases.map(purchaseCard).join('');
     }).join('');
   }
 
@@ -3121,50 +3133,79 @@ window.downloadTaxXlsx = () => {
 
 function viewReport() {
   let html = '';
-  if (!D.monthly.length) {
+  const purchaseMonthly = D.purchase_monthly || [];
+  if (!D.monthly.length && !purchaseMonthly.length) {
     html = '<div class="empty">尚無資料</div>';
   } else {
-    const reportPeriodSeg = `<div class="seg" style="margin-bottom:12px">
+    html = `<div class="seg" style="margin-bottom:12px">
       <button class="${reportPeriod === 'm12' ? 'on' : ''}" onclick="setReportPeriod('m12')">近12個月</button>
       <button class="${reportPeriod === 'all' ? 'on' : ''}" onclick="setReportPeriod('all')">全部</button>
     </div>`;
+    // 近12個月 = the last 12 months that have data, the same rule for 銷貨 and 進貨
+    const lastYear = list => reportPeriod === 'm12' ? list.slice(-12) : list;
 
-    let rows = D.monthly;
-    if (reportPeriod === 'm12') {
-      rows = rows.slice(-12);
+    if (D.monthly.length) {
+      const rows = lastYear(D.monthly);
+
+      const hasCommission = rows.some(r => r.commission > 0);
+      const hasExtra = rows.some(r => r.extra > 0);
+      const tot = rows.reduce((a, r) => ({
+        revenue: a.revenue + r.revenue, cost: a.cost + r.cost, commission: a.commission + r.commission,
+        extra: a.extra + r.extra, profit: a.profit + r.profit, qty: a.qty + r.qty
+      }), { revenue: 0, cost: 0, commission: 0, extra: 0, profit: 0, qty: 0 });
+      const max = Math.max(...rows.map(r => r.revenue), 1);
+      const W = 660, H = 200, bw = Math.min(44, (W - 40) / rows.length / 1.6);
+      const bars = rows.map((r, i) => {
+        const x = 30 + i * ((W - 40) / rows.length);
+        const hr = r.revenue / max * (H - 30), hp = Math.max(0, r.profit) / max * (H - 30);
+        return `<rect x="${x}" y="${H - 20 - hr}" width="${bw}" height="${hr}" rx="4" fill="#3b4a9f" opacity=".85"/>
+          <rect x="${x + bw * .45}" y="${H - 20 - hp}" width="${bw * .55}" height="${hp}" rx="3" fill="#1a8f5c"/>
+          <text x="${x + bw / 2}" y="${H - 5}" font-size="10" text-anchor="middle" fill="#6b7290">${r.ym.slice(5)}</text>`;
+      }).join('');
+      html += `<h2 class="section">銷貨統計</h2><div class="chart-card">
+          <div class="legend"><span><span class="dot" style="background:#3b4a9f"></span>銷售</span>
+          <span><span class="dot" style="background:#1a8f5c"></span>毛利</span></div>
+          <svg viewBox="0 0 ${W} ${H}" style="width:100%">${bars}</svg>
+        </div>
+        <div class="table-scroll">
+        <table>
+          <tr><th>月份</th><th>銷售總額</th><th>成本</th>${hasCommission ? '<th>佣金</th>' : ''}${hasExtra ? '<th>其他費用</th>' : ''}<th>毛利</th><th>台數</th><th>毛利率</th></tr>
+          ${rows.map(r => `<tr><td>${r.ym}</td><td>${fmt(r.revenue)}</td><td>${fmt(r.cost)}</td>${hasCommission ? `<td>${fmt(r.commission)}</td>` : ''}${hasExtra ? `<td>${fmt(r.extra)}</td>` : ''}
+            <td class="${r.profit >= 0 ? 'pos' : 'neg'}">${fmt(r.profit)}</td><td>${r.qty}</td>
+            <td>${r.revenue ? (r.profit / r.revenue * 100).toFixed(1) : '0.0'}%</td></tr>`).join('')}
+          <tr class="total"><td>合計</td><td>${fmt(tot.revenue)}</td><td>${fmt(tot.cost)}</td>${hasCommission ? `<td>${fmt(tot.commission)}</td>` : ''}${hasExtra ? `<td>${fmt(tot.extra)}</td>` : ''}
+            <td>${fmt(tot.profit)}</td><td>${tot.qty}</td>
+            <td>${tot.revenue ? (tot.profit / tot.revenue * 100).toFixed(1) : '0.0'}%</td></tr>
+        </table>
+        </div>`;
     }
 
-    const hasCommission = rows.some(r => r.commission > 0);
-    const hasExtra = rows.some(r => r.extra > 0);
-    const tot = rows.reduce((a, r) => ({
-      revenue: a.revenue + r.revenue, cost: a.cost + r.cost, commission: a.commission + r.commission,
-      extra: a.extra + r.extra, profit: a.profit + r.profit, qty: a.qty + r.qty
-    }), { revenue: 0, cost: 0, commission: 0, extra: 0, profit: 0, qty: 0 });
-    const max = Math.max(...rows.map(r => r.revenue), 1);
-    const W = 660, H = 200, bw = Math.min(44, (W - 40) / rows.length / 1.6);
-    const bars = rows.map((r, i) => {
-      const x = 30 + i * ((W - 40) / rows.length);
-      const hr = r.revenue / max * (H - 30), hp = Math.max(0, r.profit) / max * (H - 30);
-      return `<rect x="${x}" y="${H - 20 - hr}" width="${bw}" height="${hr}" rx="4" fill="#3b4a9f" opacity=".85"/>
-        <rect x="${x + bw * .45}" y="${H - 20 - hp}" width="${bw * .55}" height="${hp}" rx="3" fill="#1a8f5c"/>
-        <text x="${x + bw / 2}" y="${H - 5}" font-size="10" text-anchor="middle" fill="#6b7290">${r.ym.slice(5)}</text>`;
-    }).join('');
-    html = reportPeriodSeg + `<div class="chart-card">
-        <div class="legend"><span><span class="dot" style="background:#3b4a9f"></span>銷售</span>
-        <span><span class="dot" style="background:#1a8f5c"></span>毛利</span></div>
-        <svg viewBox="0 0 ${W} ${H}" style="width:100%">${bars}</svg>
-      </div>
-      <div class="table-scroll">
-      <table>
-        <tr><th>月份</th><th>銷售總額</th><th>成本</th>${hasCommission ? '<th>佣金</th>' : ''}${hasExtra ? '<th>其他費用</th>' : ''}<th>毛利</th><th>台數</th><th>毛利率</th></tr>
-        ${rows.map(r => `<tr><td>${r.ym}</td><td>${fmt(r.revenue)}</td><td>${fmt(r.cost)}</td>${hasCommission ? `<td>${fmt(r.commission)}</td>` : ''}${hasExtra ? `<td>${fmt(r.extra)}</td>` : ''}
-          <td class="${r.profit >= 0 ? 'pos' : 'neg'}">${fmt(r.profit)}</td><td>${r.qty}</td>
-          <td>${r.revenue ? (r.profit / r.revenue * 100).toFixed(1) : '0.0'}%</td></tr>`).join('')}
-        <tr class="total"><td>合計</td><td>${fmt(tot.revenue)}</td><td>${fmt(tot.cost)}</td>${hasCommission ? `<td>${fmt(tot.commission)}</td>` : ''}${hasExtra ? `<td>${fmt(tot.extra)}</td>` : ''}
-          <td>${fmt(tot.profit)}</td><td>${tot.qty}</td>
-          <td>${tot.revenue ? (tot.profit / tot.revenue * 100).toFixed(1) : '0.0'}%</td></tr>
-      </table>
-      </div>`;
+    // 進貨統計: the purchase-side twin of the 銷貨 chart + table above
+    if (purchaseMonthly.length) {
+      const rows = lastYear(purchaseMonthly);
+      const tot = rows.reduce((a, r) => ({ total: a.total + r.total, qty: a.qty + r.qty, n: a.n + r.n }),
+        { total: 0, qty: 0, n: 0 });
+      const avg = r => r.qty ? fmt(halfUp(r.total / r.qty)) : '—';
+      const max = Math.max(...rows.map(r => r.total), 1);
+      const W = 660, H = 200, bw = Math.min(44, (W - 40) / rows.length / 1.6);
+      const bars = rows.map((r, i) => {
+        const x = 30 + i * ((W - 40) / rows.length);
+        const h = Math.max(0, r.total) / max * (H - 30);
+        return `<rect x="${x}" y="${H - 20 - h}" width="${bw}" height="${h}" rx="4" fill="#b7791f" opacity=".85"/>
+          <text x="${x + bw / 2}" y="${H - 5}" font-size="10" text-anchor="middle" fill="#6b7290">${r.ym.slice(5)}</text>`;
+      }).join('');
+      html += `<h2 class="section">進貨統計</h2><div class="chart-card">
+          <div class="legend"><span><span class="dot" style="background:#b7791f"></span>進貨金額</span></div>
+          <svg viewBox="0 0 ${W} ${H}" style="width:100%">${bars}</svg>
+        </div>
+        <div class="table-scroll">
+        <table>
+          <tr><th>月份</th><th>進貨金額</th><th>台數</th><th>筆數</th><th>平均單價</th></tr>
+          ${rows.map(r => `<tr><td>${r.ym}</td><td>${fmt(r.total)}</td><td>${r.qty}</td><td>${r.n}</td><td>${avg(r)}</td></tr>`).join('')}
+          <tr class="total"><td>合計</td><td>${fmt(tot.total)}</td><td>${tot.qty}</td><td>${tot.n}</td><td>${avg(tot)}</td></tr>
+        </table>
+        </div>`;
+    }
     if (D.franchise_flow && D.franchise_flow.length) {
       const frows = D.franchise_flow;
       const net = r => r.dep_in - r.dep_out - r.comm_net - r.tax - r.health;

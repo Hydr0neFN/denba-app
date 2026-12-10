@@ -875,6 +875,17 @@ SELECT substr(date,1,7) AS ym,
 FROM sales WHERE user_id=? GROUP BY ym ORDER BY ym
 """
 
+# the purchase-side twin of MONTHLY_SQL (進貨統計). qty is the ledger qty on the purchase
+# row, so legacy Excel rows without linked units still count; 總部月租機 have no purchase
+# row and are never part of 進貨.
+PURCHASE_MONTHLY_SQL = """
+SELECT substr(date,1,7) AS ym,
+       SUM(total) AS total,
+       SUM(qty) AS qty,
+       COUNT(*) AS n
+FROM purchases WHERE user_id=? GROUP BY ym ORDER BY ym
+"""
+
 # cash-basis view of 居間特許 money flow: deposit receipt counts in the deposit month
 # (whether the machine has sold yet — consignments — or not — the sale row),
 # deposit refund + net commission payout count in the settlement month
@@ -913,6 +924,7 @@ def data():
         trials=[dict(r) for r in con.execute(
             "SELECT * FROM trials WHERE user_id=? ORDER BY returned, start_date DESC, id DESC", (uid,))],
         monthly=[dict(r) for r in con.execute(MONTHLY_SQL, (uid,))],
+        purchase_monthly=[dict(r) for r in con.execute(PURCHASE_MONTHLY_SQL, (uid,))],
         franchise_flow=[dict(r) for r in con.execute(FRANCHISE_FLOW_SQL, (uid, uid, uid, uid))],
         consignments=[dict(r) for r in con.execute(
             "SELECT c.*, u.serial AS serial, u.model AS model FROM consignments c"
@@ -2294,6 +2306,25 @@ def build_workbook(con, uid):
         for cell in row:
             cell.number_format = "0.0%"
     style_head(ws, 8, [10, 12, 12, 11, 11, 12, 10, 9])
+
+    ws = wb.create_sheet("進貨月報")
+    ws.append(["月份", "進貨金額", "進貨台數", "進貨筆數", "平均單價"])
+    prows = list(con.execute(PURCHASE_MONTHLY_SQL, (uid,)))
+    for r in prows:
+        ws.append([r["ym"], r["total"], r["qty"], r["n"], half_up(r["total"] / r["qty"]) if r["qty"] else None])
+    if prows:
+        pt = sum(r["total"] for r in prows)
+        pq = sum(r["qty"] for r in prows)
+        pn = sum(r["n"] for r in prows)
+        ws.append(["合計", pt, pq, pn, half_up(pt / pq) if pq else None])
+        ws.cell(row=len(prows) + 2, column=1).font = Font(bold=True)
+    for row in ws.iter_rows(min_row=2, min_col=2, max_col=2):
+        for cell in row:
+            cell.number_format = money
+    for row in ws.iter_rows(min_row=2, min_col=5, max_col=5):
+        for cell in row:
+            cell.number_format = money
+    style_head(ws, 5, [10, 12, 10, 10, 12])
 
     ws = wb.create_sheet("特許金流")
     ws.append(["月份", "保證金收", "退保證金", "實付佣金", "預扣稅款", "補充保費", "淨流"])

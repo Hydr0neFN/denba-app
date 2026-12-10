@@ -44,9 +44,9 @@ Inventory is derived from `units.status` — there is no separate stock count to
 
 ## 月報 and exports
 
-- **月報** — monthly revenue/cost/profit/margin table + bar chart
+- **月報** — 銷貨統計 (monthly revenue/cost/profit/margin table + bar chart) and 進貨統計, the same view for purchases (monthly purchase amount, units, purchase count and average unit cost, table + bar chart); the 進貨 list is also grouped by month with a subtotal per month
 - **報稅匯出** — one-click **執行業務所得印領清冊** (`GET /api/tax-export.xlsx?year=YYYY`, or a year-picker card at the bottom of 月報): fills the accountant's blank `tax_template.xlsx` in place so 標楷體/borders/print-layout match the official 範本 byte-for-byte, writing only the ROC-year title, 特許人 names, and per-month settled-payout figures (佣金/扣繳稅額 10%/補充保費 2.11%/實領). Data = settled 居間特許 payouts keyed by 結清日; 身份證號/地址/扶養人數/前期佣金 left blank for the owner to hand-fill. Unlike the main export this sheet keeps SUM **formulas** (the accountant edits it in Excel)
-- **Excel export** — one click, 7-sheet workbook (月報 / 特許金流 / 特許人扣繳彙總 / 銷售明細 / 進貨明細 / 庫存 / 試用出租) with values, not formulas, so iPad QuickLook renders correctly. Also available headless: `python server.py export out.xlsx [user_id]`
+- **Excel export** — one click, 9-sheet workbook (月報 / 進貨月報 / 特許金流 / 特許人扣繳彙總 / 特許機 / 銷售明細 / 進貨明細 / 庫存 / 試用出租) with values, not formulas, so iPad QuickLook renders correctly. Also available headless: `python server.py export out.xlsx [user_id]`
 
 ## Accounts, security and backups
 
