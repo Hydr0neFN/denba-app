@@ -127,6 +127,58 @@ let lastActiveElement = null;
 const hasNaN = v => typeof v === 'number' ? Number.isNaN(v)
   : (v && typeof v === 'object') ? Object.values(v).some(hasNaN) : false;
 
+/* 送出前確認：主要金額是 0，或 DB 開頭的貨號格式不對，就跳出「返回修改／照樣送出」。
+   有時候會先用 0 或暫時的貨號佔位，所以只確認、不擋。總部月租機的標價本來就可以空著，不檢查。 */
+const ZERO_LABEL = { total: '金額', total_price: '銷售總價', price: '售價', cost: '成本' };
+function preSendIssues(path, body) {
+  if (!body || typeof body !== 'object') return [];
+  const out = [];
+  const hq = path === '/api/unit/hq' || 'hq_due' in body;
+  for (const [k, label] of Object.entries(ZERO_LABEL)) {
+    if (k === 'cost' && hq) continue;
+    if (body[k] === 0) out.push(`${label}是 0`);
+  }
+  (Array.isArray(body.items) ? body.items : []).forEach((it, i) => {
+    if (it && it.total === 0) out.push(`第 ${i + 1} 筆型號的金額是 0`);
+  });
+  if (body.prices && Object.values(body.prices).some(v => v === 0)) out.push('有一台的售價是 0');
+  if (body.costs && Object.values(body.costs).some(v => v === 0)) out.push('有一台的成本是 0');
+  const serials = [];
+  const add = v => {
+    if (typeof v === 'string') serials.push(v);
+    else if (Array.isArray(v)) v.forEach(add);
+    else if (v && typeof v === 'object') Object.values(v).forEach(add);
+  };
+  add(body.serial); add(body.serials); add(body.serial_fix);
+  (Array.isArray(body.items) ? body.items : []).forEach(it => it && add(it.serials));
+  [...new Set(serials.map(normSerial))].filter(serialLooksOff)
+    .forEach(v => out.push(`貨號 ${v} 格式看起來不對（例：DBH-J251100540）`));
+  return out;
+}
+function confirmPreSend(issues) {
+  return new Promise(resolve => {
+    const box = document.createElement('div');
+    box.className = 'presend';
+    box.innerHTML = `<div class="presend-card" role="alertdialog" aria-modal="true" aria-labelledby="ps_t">
+      <h2 id="ps_t">送出前確認一下</h2>
+      <ul>${issues.map(t => `<li>${esc(t)}</li>`).join('')}</ul>
+      <div class="presend-actions">
+        <button class="btn primary" data-go="0">返回修改</button>
+        <button class="btn" data-go="1">照樣送出</button>
+      </div></div>`;
+    const done = ok => { box.remove(); document.removeEventListener('keydown', onKey, true); resolve(ok); };
+    const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); done(false); } };
+    box.addEventListener('click', e => {
+      const b = e.target.closest('[data-go]');
+      if (b) done(b.dataset.go === '1');
+      else if (e.target === box) done(false);
+    });
+    document.addEventListener('keydown', onKey, true);
+    document.body.appendChild(box);
+    box.querySelector('[data-go="0"]').focus();
+  });
+}
+
 async function api(path, opts = {}) {
   opts.headers = { ...CSRF_H };
   if (opts.body) {
@@ -134,6 +186,8 @@ async function api(path, opts = {}) {
       errorToast('金額或數量請填數字（可以有逗號）');
       throw new Error('bad number');
     }
+    const issues = preSendIssues(path, opts.body);
+    if (issues.length && !(await confirmPreSend(issues))) throw new Error('cancelled');
     opts.method = opts.method || 'POST';
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(opts.body);

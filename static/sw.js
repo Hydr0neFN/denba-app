@@ -1,4 +1,4 @@
-const V = 'denba-v54';
+const V = 'denba-v55';
 const ASSETS = ['/', '/static/style.css', '/static/app.js', '/static/manifest.json'];
 
 self.addEventListener('install', e => {
