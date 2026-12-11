@@ -12,17 +12,17 @@ const halfUp = x => Math.round(x);   // Math.round is half-up for positives — 
 // only in which input holds the 售價 (priceSel). 保證金／佣金比例 are measured against 原價,
 // so a 特許's personal discount (原價 − 售價) comes out of 佣金 = 售價 − 保證金.
 function franchiseFormHelpers(priceSel) {
-  const baseVal = () => (+$('#f_list').value || 0) || (+$(priceSel).value || 0);
+  const baseVal = () => (toNum($('#f_list').value)) || (toNum($(priceSel).value));
   const syncPct = () => {
-    const base = baseVal(), deposit = +$('#f_deposit').value || 0;
+    const base = baseVal(), deposit = toNum($('#f_deposit').value);
     if (base > 0) $('#f_pct').value = +(((base - deposit) / base) * 100).toFixed(2);
   };
   // show what the 特許's own 折讓 took off the commission, right beside the 佣金 field
   const syncCommLabel = () => {
     const el = $('#f_comm_lbl');
     if (!el) return;
-    const gross = baseVal() - (+$('#f_deposit').value || 0);
-    const comm = +$('#f_comm').value || 0;
+    const gross = baseVal() - (toNum($('#f_deposit').value));
+    const comm = toNum($('#f_comm').value);
     const disc = gross - comm;
     el.innerHTML = disc > 0
       ? `佣金 <span class="neg">−${fmt(disc)} 折讓</span>`
@@ -31,7 +31,7 @@ function franchiseFormHelpers(priceSel) {
   };
   const fillTaxHealth = () => {
     // withheld on the commission at 原價 (原價 − 保證金), not on what a discount left of it
-    const gross = baseVal() - (+$('#f_deposit').value || 0);
+    const gross = baseVal() - (toNum($('#f_deposit').value));
     $('#f_tax').value = halfUp(gross * WITHHOLD_RATE);
     $('#f_health').value = halfUp(gross * HEALTH_RATE);
   };
@@ -51,6 +51,16 @@ const nextMonth15 = d => {
   return m === 12 ? `${y + 1}-01-15` : `${y}-${String(m + 1).padStart(2, '0')}-15`;
 };
 const fmt = n => '$' + (n || 0).toLocaleString('zh-TW');
+// 金額／數量欄位轉數字：接受「108,000」、全形數字、空白、$ 與「元」。
+// 空白算 0；其他打錯的內容回傳 NaN，api() 送出前會擋下來，不會默默存成 0。
+const toNum = v => {
+  const s = String(v ?? '').normalize('NFKC').replace(/[\s,$元]/g, '');
+  if (s === '') return 0;
+  return /^-?\d+(\.\d+)?$/.test(s) ? +s : NaN;
+};
+// 貨號比對用：全形轉半形、去空白、轉大寫，和 server.py 的 norm_serial() 一致。
+const normSerial = v => String(v ?? '').normalize('NFKC').replace(/\s+/g, '').toUpperCase();
+const serialHit = (serial, q) => normSerial(serial).includes(normSerial(q));
 const today = () => new Date().toLocaleDateString('sv-SE');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -114,9 +124,16 @@ let cachedSysBackups = [];
 let lastActiveElement = null;
 
 /* ---------- api ---------- */
+const hasNaN = v => typeof v === 'number' ? Number.isNaN(v)
+  : (v && typeof v === 'object') ? Object.values(v).some(hasNaN) : false;
+
 async function api(path, opts = {}) {
   opts.headers = { ...CSRF_H };
   if (opts.body) {
+    if (hasNaN(opts.body)) {
+      errorToast('金額或數量請填數字（可以有逗號）');
+      throw new Error('bad number');
+    }
     opts.method = opts.method || 'POST';
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(opts.body);
@@ -210,6 +227,39 @@ $('#logoutBtn').onclick = async () => { await fetch('/api/logout', { method: 'PO
    畫面停留在舊資料上看起來仍是登入中，直到下一次操作才發現已登出。
    這裡在回到前景時主動打一次 /api/data：逾時就會拿到 401，
    由 api() 導向登入畫面（Face ID／passkey 可直接登入）。 */
+/* 貨號欄位：邊打邊轉大寫、去空格（全形也轉半形），存進去的就和 server 的 norm_serial() 一樣。
+   DB 開頭的貨號應該長得像 DBH-J251100540／DBHS-J251200401（字母-字母+9 碼數字），
+   不符合就在欄位下方顯示紅字提醒；只是提醒，不擋送出。 */
+const SERIAL_SEL = 'input.f_row_serial, input.pe-serial, input.serial-in, input#f_serial, input#hq_serial';
+const serialLooksOff = v => v.startsWith('DB') && !/^DB[A-Z]{1,2}-[A-Z]\d{9}$/.test(v);
+function serialHint(inp, force) {
+  let h = inp.nextElementSibling;
+  if (!h || !h.classList.contains('serial-hint')) {
+    h = document.createElement('div');
+    h.className = 'serial-hint';
+    inp.after(h);
+  }
+  const v = inp.value;
+  // 還在打的時候先不亮紅字，打滿長度或離開欄位才判斷
+  const show = serialLooksOff(v) && (force || v.length >= 14 || h.textContent);
+  h.textContent = show ? '貨號格式看起來不對（例：DBH-J251100540），請再確認' : '';
+}
+document.addEventListener('input', e => {
+  const inp = e.target;
+  if (!inp.matches || !inp.matches(SERIAL_SEL) || e.isComposing) return;
+  const v = inp.value, pos = inp.selectionStart ?? v.length;
+  const nv = normSerial(v);
+  if (nv !== v) {
+    const caret = normSerial(v.slice(0, pos)).length;
+    inp.value = nv;
+    try { inp.setSelectionRange(caret, caret); } catch (_) { /* 某些 input type 不支援 */ }
+  }
+  serialHint(inp, false);
+});
+['focusin', 'focusout'].forEach(t => document.addEventListener(t, e => {
+  if (e.target.matches && e.target.matches(SERIAL_SEL)) serialHint(e.target, true);
+}));
+
 let _hiddenAt = 0;
 document.addEventListener('visibilitychange', async () => {
   if (document.hidden) { _hiddenAt = Date.now(); return; }
@@ -611,7 +661,7 @@ function viewSales() {
     } else {
       g.matchesSearch = g.rows.some(s =>
         (s.customer || '').toLowerCase().includes(q) ||
-        (s.serial || '').toLowerCase().includes(q) ||
+        serialHit(s.serial, q) ||
         (s.model || '').toLowerCase().includes(q) ||
         (s.agent || '').toLowerCase().includes(q) ||
         (s.note || '').toLowerCase().includes(q)
@@ -826,7 +876,7 @@ function openSaleGroupEditForm(gid) {
   const health0 = isFr0 ? anchor.health_fee : calc0.health;
   // 原價 (blank = no discount); 保證金／佣金比例 are measured against it, not against 售價
   const list0 = isFr0 && anchor.list_price ? anchor.list_price : '';
-  const base0 = (+list0 || 0) || totalPriceVal;
+  const base0 = (toNum(list0)) || totalPriceVal;
   const pct0 = base0 > 0 ? +(((base0 - dep0) / base0) * 100).toFixed(2) : DEFAULT_COMM_PCT;
   const depdate0 = (isFr0 && anchor.deposit_date) ? anchor.deposit_date : anchor.date;
   const setdate0 = (isFr0 && anchor.settle_date) ? anchor.settle_date : nextMonth15(anchor.date);
@@ -939,7 +989,7 @@ function openSaleGroupEditForm(gid) {
       el.oninput = () => {
         let sum = 0;
         $('#f_prices_list').querySelectorAll('.f_row_price').forEach(inp => {
-          sum += +inp.value || 0;
+          sum += toNum(inp.value);
         });
         $('#f_total_price').value = sum;
         if (saleType === 'franchise') {
@@ -968,26 +1018,26 @@ function openSaleGroupEditForm(gid) {
   };
 
   const preview = () => {
-    const totalPrice = +$('#f_total_price').value || 0;
-    const fee = +$('#f_fee').value || 0;
+    const totalPrice = toNum($('#f_total_price').value);
+    const fee = toNum($('#f_fee').value);
     const rev = totalPrice - fee;
 
     let cost = 0;
     $('#f_units_list').querySelectorAll('.f_row_cost').forEach(inp => {
-      cost += +inp.value || 0;
+      cost += toNum(inp.value);
     });
 
-    const extra = +$('#f_extra').value || 0;
+    const extra = toNum($('#f_extra').value);
     const extraTxt = extra ? `｜${esc($('#f_extralbl').value.trim() || '其他費用')} −${fmt(extra)}` : '';
 
     if (saleType === 'franchise') {
-      const commission = +$('#f_comm').value || 0;
-      const netComm = commission - (+$('#f_tax').value || 0) - (+$('#f_health').value || 0);
+      const commission = toNum($('#f_comm').value);
+      const netComm = commission - (toNum($('#f_tax').value)) - (toNum($('#f_health').value));
       const p = rev - cost - commission - extra;
       const base = baseVal();
-      const pctLow = base > 0 && (base - (+$('#f_deposit').value || 0)) * 10000 < base * 1211;
+      const pctLow = base > 0 && (base - (toNum($('#f_deposit').value))) * 10000 < base * 1211;
       syncCommLabel();
-      const listP = +$('#f_list').value || 0;
+      const listP = toNum($('#f_list').value);
       const discTxt = listP > totalPrice ? `原價 ${fmt(listP)}｜折讓 −${fmt(listP - totalPrice)}（由佣金吸收）<br>` : '';
       $('#f_preview').innerHTML = discTxt +
         `實收 <b>${fmt(rev)}</b>｜成本 ${fmt(cost)}｜佣金 ${fmt(commission)}｜實付佣金 ${fmt(netComm)}${extraTxt}｜毛利 <b class="${p >= 0 ? 'pos' : 'neg'}">${fmt(p)}</b>` +
@@ -1003,14 +1053,14 @@ function openSaleGroupEditForm(gid) {
   const { baseVal, syncPct, syncCommLabel, fillTaxHealth } = franchiseFormHelpers('#f_total_price');
 
   const recompute = () => {
-    const totalPrice = +$('#f_total_price').value || 0, deposit = +$('#f_deposit').value || 0;
+    const totalPrice = toNum($('#f_total_price').value), deposit = toNum($('#f_deposit').value);
     $('#f_comm').value = totalPrice - deposit;
     syncPct(); fillTaxHealth(); preview();
   };
 
   const recalcFromPct = () => {
-    const totalPrice = +$('#f_total_price').value || 0, base = baseVal();
-    const pct = Math.min(100, Math.max(0, +$('#f_pct').value || 0));
+    const totalPrice = toNum($('#f_total_price').value), base = baseVal();
+    const pct = Math.min(100, Math.max(0, toNum($('#f_pct').value)));
     const deposit = halfUp(base * (100 - pct) / 100);
     $('#f_deposit').value = deposit;
     $('#f_comm').value = totalPrice - deposit;
@@ -1065,8 +1115,8 @@ function openSaleGroupEditForm(gid) {
     }
   };
   $('#f_comm').oninput = () => {
-    const totalPrice = +$('#f_total_price').value || 0;
-    $('#f_deposit').value = totalPrice - (+$('#f_comm').value || 0);
+    const totalPrice = toNum($('#f_total_price').value);
+    $('#f_deposit').value = totalPrice - (toNum($('#f_comm').value));
     syncPct(); fillTaxHealth(); preview();
   };
 
@@ -1079,7 +1129,7 @@ function openSaleGroupEditForm(gid) {
       updatePricesList();
       let sum = 0;
       $('#f_prices_list').querySelectorAll('.f_row_price').forEach(inp => {
-        sum += +inp.value || 0;
+        sum += toNum(inp.value);
       });
       $('#f_total_price').value = sum;
       $('#f_toggle_prices').innerText = '取消調整各台分配';
@@ -1118,8 +1168,8 @@ async function submitSaleGroupEdit(gid) {
     date: $('#f_date').value,
     customer: $('#f_cust').value.trim(),
     note: $('#f_note').value.trim(),
-    card_fee: +$('#f_fee').value || 0,
-    extra_fee: +$('#f_extra').value || 0,
+    card_fee: toNum($('#f_fee').value),
+    extra_fee: toNum($('#f_extra').value),
     extra_label: $('#f_extralbl').value.trim(),
     warranty_no: $('#f_warranty').value.trim(),
     sale_type: saleType
@@ -1127,11 +1177,11 @@ async function submitSaleGroupEdit(gid) {
   if (saleType === 'franchise') {
     body.agent = $('#f_agent').value.trim();
     body.deposit_date = $('#f_depdate').value;
-    body.list_price = +$('#f_list').value || 0;
-    body.deposit = +$('#f_deposit').value || 0;
-    body.commission = +$('#f_comm').value || 0;
-    body.tax = +$('#f_tax').value || 0;
-    body.health_fee = +$('#f_health').value || 0;
+    body.list_price = toNum($('#f_list').value);
+    body.deposit = toNum($('#f_deposit').value);
+    body.commission = toNum($('#f_comm').value);
+    body.tax = toNum($('#f_tax').value);
+    body.health_fee = toNum($('#f_health').value);
     body.settled = settled;
     body.settle_date = $('#f_setdate').value;
   }
@@ -1139,11 +1189,11 @@ async function submitSaleGroupEdit(gid) {
     const prices = {};
     $('#f_prices_list').querySelectorAll('.f_row_price').forEach(inp => {
       const rid = inp.dataset.rid;
-      prices[rid] = +inp.value || 0;
+      prices[rid] = toNum(inp.value);
     });
     body.prices = prices;
   } else {
-    body.total_price = +$('#f_total_price').value || 0;
+    body.total_price = toNum($('#f_total_price').value);
   }
   if (saleType === 'franchise' && body.list_price) {
     const totalP = body.prices
@@ -1154,7 +1204,7 @@ async function submitSaleGroupEdit(gid) {
   const costs = {};
   $('#f_units_list').querySelectorAll('.f_row_cost').forEach(inp => {
     const rid = inp.dataset.rid;
-    costs[rid] = +inp.value || 0;
+    costs[rid] = toNum(inp.value);
   });
   body.costs = costs;
   const serials = {};
@@ -1225,7 +1275,7 @@ function openSaleEditForm(id) {
   const health0 = isFr0 ? s.health_fee : calc0.health;
   // 原價 (blank = no discount); 保證金／佣金比例 are measured against it, not against 售價
   const list0 = isFr0 && s.list_price ? s.list_price : '';
-  const base0 = (+list0 || 0) || s.price;
+  const base0 = (toNum(list0)) || s.price;
   const pct0 = base0 > 0 ? +(((base0 - dep0) / base0) * 100).toFixed(2) : DEFAULT_COMM_PCT;
   const depdate0 = (isFr0 && s.deposit_date) ? s.deposit_date : s.date;
   const setdate0 = (isFr0 && s.settle_date) ? s.settle_date : nextMonth15(s.date);
@@ -1316,18 +1366,18 @@ function openSaleEditForm(id) {
     $('#f_models').querySelectorAll('button').forEach(b => b.onclick = () => { model = b.dataset.m; renderModels(); });
   };
   const preview = () => {
-    const price = +$('#f_price').value || 0, fee = +$('#f_fee').value || 0, cost = +$('#f_cost').value || 0;
+    const price = toNum($('#f_price').value), fee = toNum($('#f_fee').value), cost = toNum($('#f_cost').value);
     const rev = price - fee;
-    const extra = +$('#f_extra').value || 0;
+    const extra = toNum($('#f_extra').value);
     const extraTxt = extra ? `｜${esc($('#f_extralbl').value.trim() || '其他費用')} −${fmt(extra)}` : '';
     if (saleType === 'franchise') {
-      const commission = +$('#f_comm').value || 0;
-      const netComm = commission - (+$('#f_tax').value || 0) - (+$('#f_health').value || 0);
+      const commission = toNum($('#f_comm').value);
+      const netComm = commission - (toNum($('#f_tax').value)) - (toNum($('#f_health').value));
       const p = rev - cost - commission - extra;
       const base = baseVal();
-      const pctLow = base > 0 && (base - (+$('#f_deposit').value || 0)) * 10000 < base * 1211;
+      const pctLow = base > 0 && (base - (toNum($('#f_deposit').value))) * 10000 < base * 1211;
       syncCommLabel();
-      const listP = +$('#f_list').value || 0;
+      const listP = toNum($('#f_list').value);
       const discTxt = listP > price ? `原價 ${fmt(listP)}｜折讓 −${fmt(listP - price)}（由佣金吸收）<br>` : '';
       $('#f_preview').innerHTML = discTxt +
         `實收 <b>${fmt(rev)}</b>｜成本 ${fmt(cost)}｜佣金 ${fmt(commission)}｜實付佣金 ${fmt(netComm)}${extraTxt}｜毛利 <b class="${p >= 0 ? 'pos' : 'neg'}">${fmt(p)}</b>` +
@@ -1341,13 +1391,13 @@ function openSaleEditForm(id) {
   };
   const { baseVal, syncPct, syncCommLabel, fillTaxHealth } = franchiseFormHelpers('#f_price');
   const recompute = () => {
-    const price = +$('#f_price').value || 0, deposit = +$('#f_deposit').value || 0;
+    const price = toNum($('#f_price').value), deposit = toNum($('#f_deposit').value);
     $('#f_comm').value = price - deposit;
     syncPct(); fillTaxHealth(); preview();
   };
   const recalcFromPct = () => {
-    const price = +$('#f_price').value || 0, base = baseVal();
-    const pct = Math.min(100, Math.max(0, +$('#f_pct').value || 0));
+    const price = toNum($('#f_price').value), base = baseVal();
+    const pct = Math.min(100, Math.max(0, toNum($('#f_pct').value)));
     const deposit = halfUp(base * (100 - pct) / 100);
     $('#f_deposit').value = deposit;
     $('#f_comm').value = price - deposit;
@@ -1392,8 +1442,8 @@ function openSaleEditForm(id) {
     }
   };
   $('#f_comm').oninput = () => {
-    const price = +$('#f_price').value || 0;
-    $('#f_deposit').value = price - (+$('#f_comm').value || 0);
+    const price = toNum($('#f_price').value);
+    $('#f_deposit').value = price - (toNum($('#f_comm').value));
     syncPct(); fillTaxHealth(); preview();
   };
   ['#f_fee', '#f_cost', '#f_tax', '#f_health', '#f_extra', '#f_extralbl'].forEach(sel => $(sel).oninput = preview);
@@ -1412,21 +1462,21 @@ async function submitSaleEdit(id) {
   const body = {
     date: $('#f_date').value, customer: $('#f_cust').value.trim(),
     model: window._seModel(), serial: $('#f_serial').value.trim(),
-    price: +$('#f_price').value || 0, card_fee: +$('#f_fee').value || 0,
-    cost: +$('#f_cost').value || 0, warranty_no: $('#f_warranty').value.trim(),
+    price: toNum($('#f_price').value), card_fee: toNum($('#f_fee').value),
+    cost: toNum($('#f_cost').value), warranty_no: $('#f_warranty').value.trim(),
     note: $('#f_note').value.trim(),
-    extra_fee: +$('#f_extra').value || 0, extra_label: $('#f_extralbl').value.trim()
+    extra_fee: toNum($('#f_extra').value), extra_label: $('#f_extralbl').value.trim()
   };
   body.sale_type = window._seType();
   if (body.sale_type === 'franchise') {
     body.agent = $('#f_agent').value.trim();
     body.deposit_date = $('#f_depdate').value;
-    body.list_price = +$('#f_list').value || 0;
+    body.list_price = toNum($('#f_list').value);
     if (body.list_price && body.list_price < body.price) { errorToast('原價不可低於售價'); return; }
-    body.deposit = +$('#f_deposit').value || 0;
-    body.commission = +$('#f_comm').value || 0;
-    body.tax = +$('#f_tax').value || 0;
-    body.health_fee = +$('#f_health').value || 0;
+    body.deposit = toNum($('#f_deposit').value);
+    body.commission = toNum($('#f_comm').value);
+    body.tax = toNum($('#f_tax').value);
+    body.health_fee = toNum($('#f_health').value);
     body.settled = window._seSettled();
     body.settle_date = $('#f_setdate').value;
   }
@@ -1519,10 +1569,10 @@ function openSaleForm(opts = {}) {
       $('#f_setdate').oninput = () => { setdateTouched = $('#f_setdate').value !== ''; grab(); preview(); };
     }
   };
-  const pctVal = () => Math.min(100, Math.max(0, +$('#f_pct').value || 0));
+  const pctVal = () => Math.min(100, Math.max(0, toNum($('#f_pct').value)));
   const { baseVal, syncPct, syncCommLabel, fillTaxHealth } = franchiseFormHelpers('#f_price');
   const recalcFromPct = () => {
-    const price = +$('#f_price').value || 0, base = baseVal();
+    const price = toNum($('#f_price').value), base = baseVal();
     if (!price) { ['#f_deposit', '#f_comm', '#f_tax', '#f_health'].forEach(x => $(x).value = ''); preview(); return; }
     const deposit = halfUp(base * (100 - pctVal()) / 100);
     $('#f_deposit').value = deposit;
@@ -1530,9 +1580,9 @@ function openSaleForm(opts = {}) {
     fillTaxHealth(); preview();
   };
   const recalcFromDeposit = () => {
-    const price = +$('#f_price').value || 0;
+    const price = toNum($('#f_price').value);
     if (!price) { ['#f_comm', '#f_tax', '#f_health'].forEach(x => $(x).value = ''); preview(); return; }
-    $('#f_comm').value = price - (+$('#f_deposit').value || 0);
+    $('#f_comm').value = price - (toNum($('#f_deposit').value));
     syncPct(); fillTaxHealth(); preview();
   };
   $('#f_saletype').querySelectorAll('button').forEach(b => b.onclick = () => {
@@ -1571,8 +1621,8 @@ function openSaleForm(opts = {}) {
   $('#f_deposit').oninput = () => { depositMode = 'amount'; recalcFromDeposit(); };
   $('#f_comm').oninput = () => {
     depositMode = 'amount';
-    const price = +$('#f_price').value || 0;
-    $('#f_deposit').value = price - (+$('#f_comm').value || 0);
+    const price = toNum($('#f_price').value);
+    $('#f_deposit').value = price - (toNum($('#f_comm').value));
     syncPct(); fillTaxHealth(); preview();
   };
   $('#f_tax').oninput = () => preview(); $('#f_health').oninput = () => preview();
@@ -1621,23 +1671,23 @@ function openSaleForm(opts = {}) {
     document.querySelectorAll('.fix-in').forEach(inp => inp.oninput = () => { fixVals[+inp.dataset.id] = inp.value; });
   };
   const preview = () => {
-    const n = sel.size, total = +$('#f_price').value || 0, fee = +$('#f_fee').value || 0;
+    const n = sel.size, total = toNum($('#f_price').value), fee = toNum($('#f_fee').value);
     $('#f_price_lbl').textContent = n > 1 ? `銷售總價（${n} 台合計）` : '銷售單價';
     const cost = [...sel].reduce((a, id) => a + avail.find(u => u.id === id).cost, 0);
     const rev = total - fee;
     syncCommLabel();   // before the early return: the label must not freeze at 請選擇貨號
     if (!n) { $('#f_preview').innerHTML = '請選擇貨號'; return; }
-    const extra = +$('#f_extra').value || 0;
+    const extra = toNum($('#f_extra').value);
     const extraTxt = extra ? `｜${esc($('#f_extralbl').value.trim() || '其他費用')} −${fmt(extra)}` : '';
     if (saleType === 'franchise') {
-      const deposit = +$('#f_deposit').value || 0, commission = +$('#f_comm').value || 0;
-      const tax = +$('#f_tax').value || 0, health = +$('#f_health').value || 0;
+      const deposit = toNum($('#f_deposit').value), commission = toNum($('#f_comm').value);
+      const tax = toNum($('#f_tax').value), health = toNum($('#f_health').value);
       const net = commission - tax - health;
       const gp = rev - cost - commission - extra;
       const base = baseVal();
       const pctLow = base > 0 && (base - deposit) * 10000 < base * 1211;
       const sellDate = $('#f_date').value, depDate = $('#f_depdate').value, setDate = $('#f_setdate').value;
-      const listP = +$('#f_list').value || 0;
+      const listP = toNum($('#f_list').value);
       const discTxt = listP > total ? `原價 ${fmt(listP)}｜折讓 −${fmt(listP - total)}（由佣金吸收）<br>` : '';
       $('#f_preview').innerHTML = discTxt +
         `收入：保證金 ${fmt(deposit)}（${depDate.slice(5)} 暫收）｜售價 ${fmt(rev)}（${sellDate.slice(5)} 售出）<br>` +
@@ -1686,20 +1736,20 @@ async function submitSale() {
   const sel = window._saleSel;
   const body = {
     date: $('#f_date').value, customer: $('#f_cust').value.trim(),
-    unit_ids: [...sel], total_price: +$('#f_price').value || 0,
-    card_fee: +$('#f_fee').value || 0, warranty_no: $('#f_warranty').value.trim(),
+    unit_ids: [...sel], total_price: toNum($('#f_price').value),
+    card_fee: toNum($('#f_fee').value), warranty_no: $('#f_warranty').value.trim(),
     serial_fix: window._saleFix(), note: $('#f_note').value.trim(),
     sale_type: window._saleType(),
-    extra_fee: +$('#f_extra').value || 0, extra_label: $('#f_extralbl').value.trim()
+    extra_fee: toNum($('#f_extra').value), extra_label: $('#f_extralbl').value.trim()
   };
   if (window._saleType() === 'franchise') {
     body.agent = $('#f_agent').value.trim();
-    body.deposit = +$('#f_deposit').value || 0;
+    body.deposit = toNum($('#f_deposit').value);
     body.deposit_date = $('#f_depdate').value;
     body.settle_date = $('#f_setdate').value;
-    body.tax = +$('#f_tax').value || 0;
-    body.health_fee = +$('#f_health').value || 0;
-    body.list_price = +$('#f_list').value || 0;
+    body.tax = toNum($('#f_tax').value);
+    body.health_fee = toNum($('#f_health').value);
+    body.list_price = toNum($('#f_list').value);
     if (body.list_price && body.list_price < body.total_price) {
       errorToast('原價不可低於售價'); return;
     }
@@ -1730,8 +1780,8 @@ async function returnConsign(id) {
   if (!c) return;
   const amt = prompt('退款金額（預設＝保證金）', c.deposit);
   if (amt === null) return;
-  if (!confirm(`確認退回？機器回到庫存，退款 ${fmt(+amt || 0)}（記於今日）`)) return;
-  await api('/api/consign/' + id + '/return', { body: { refund_amount: +amt || 0 } });
+  if (!confirm(`確認退回？機器回到庫存，退款 ${fmt(toNum(amt))}（記於今日）`)) return;
+  await api('/api/consign/' + id + '/return', { body: { refund_amount: toNum(amt) } });
   await load();
 }
 function openConsignForm() {
@@ -1776,7 +1826,7 @@ function openConsignForm() {
     });
   };
   const preview = () => {
-    const dep = +$('#f_deposit').value || 0;
+    const dep = toNum($('#f_deposit').value);
     const u = avail.find(x => x.id === selId);
     $('#f_preview').innerHTML = u
       ? `保證金(暫收) <b>${fmt(dep)}</b>｜${$('#f_depdate').value || '—'} 收款｜機器 ${esc(u.serial)} 交由 ${esc($('#f_agent').value.trim() || '—')}`
@@ -1794,7 +1844,7 @@ async function submitConsign() {
   await api('/api/consign', {
     body: {
       agent: $('#f_agent').value.trim(), unit_id: window._cnSel(),
-      deposit: +$('#f_deposit').value || 0, deposit_date: $('#f_depdate').value,
+      deposit: toNum($('#f_deposit').value), deposit_date: $('#f_depdate').value,
       note: $('#f_note').value.trim()
     }
   });
@@ -1830,7 +1880,7 @@ async function submitConsignEdit(id) {
   await api('/api/consign/' + id, {
     method: 'PATCH',
     body: {
-      agent: $('#f_agent').value.trim(), deposit: +$('#f_deposit').value || 0,
+      agent: $('#f_agent').value.trim(), deposit: toNum($('#f_deposit').value),
       deposit_date: $('#f_depdate').value, note: $('#f_note').value.trim()
     }
   });
@@ -1852,7 +1902,7 @@ function viewPurchases() {
     filteredPurchases = filteredPurchases.filter(p => {
       const matchModel = (p.model || '').toLowerCase().includes(q);
       const matchNote = (p.note || '').toLowerCase().includes(q);
-      const matchSerials = D.units.some(u => u.purchase_id === p.id && (u.serial || '').toLowerCase().includes(q));
+      const matchSerials = D.units.some(u => u.purchase_id === p.id && serialHit(u.serial, q));
       return matchModel || matchNote || matchSerials;
     });
   }
@@ -1949,7 +1999,7 @@ function openPurchaseEditForm(id) {
     ${deleteZone(`delPurchase(${p.id})`, '刪除這筆進貨',
       '其下的機器貨號會一併刪除；已售出者無法刪')}`);
   const preview = () => {
-    const total = +$('#f_total').value || 0;
+    const total = toNum($('#f_total').value);
     $('#f_preview').innerHTML = units.length
       ? `改金額會重算 ${units.length} 台的單機成本（約 ${fmt(Math.floor(total / units.length))}／台）。已售出紀錄的成本不會變動，如需修正請至銷售頁編輯該筆。`
       : '此筆為 Excel 匯入的帳目紀錄，未連結機器，僅更新顯示金額。';
@@ -2021,7 +2071,7 @@ function openSplitForm(id) {
     rows.forEach(r => {
       const totalInp = r.querySelector('.split-total');
       if (totalInp) {
-        sum += (+totalInp.value || 0);
+        sum += (toNum(totalInp.value));
       }
     });
     const previewDiv = $('#split_preview');
@@ -2055,8 +2105,8 @@ function openSplitForm(id) {
   window.submitSplit = async () => {
     syncSplitFromDOM();
     for (const item of splitRows) {
-      const qtyVal = +item.qty || 0;
-      const totalVal = item.total === '' ? -1 : (+item.total || 0);
+      const qtyVal = toNum(item.qty);
+      const totalVal = item.total === '' ? -1 : (toNum(item.total));
       if (!item.model || qtyVal < 1 || totalVal < 0) {
         errorToast("型號、台數、金額格式不正確");
         return;
@@ -2072,8 +2122,8 @@ function openSplitForm(id) {
         body: {
           items: splitRows.map(r => ({
             model: r.model,
-            qty: +r.qty || 0,
-            total: +r.total || 0
+            qty: toNum(r.qty),
+            total: toNum(r.total)
           }))
         }
       });
@@ -2119,10 +2169,10 @@ async function submitPurchaseEdit(id) {
     const body = {
       date: $('#f_date').value,
       model: $('#f_model').value.trim(),
-      total: +$('#f_total').value || 0,
+      total: toNum($('#f_total').value),
       note: $('#f_note').value.trim()
     };
-    if ($('#f_qty')) body.qty = +$('#f_qty').value || 0;
+    if ($('#f_qty')) body.qty = toNum($('#f_qty').value);
     if (Object.keys(serials).length > 0) {
       body.serials = serials;
     }
@@ -2333,7 +2383,7 @@ function openPurchaseForm() {
           note: $('#f_note').value.trim(),
           items: blocks.map((b, idx) => ({
             model: b.model,
-            total: +b.total || 0,
+            total: toNum(b.total),
             serials: b.serials.map(s => s.trim())
           }))
         }
@@ -2467,7 +2517,7 @@ function viewTrials() {
     filteredTrials = filteredTrials.filter(t =>
       (t.customer || '').toLowerCase().includes(q) ||
       (t.model || '').toLowerCase().includes(q) ||
-      (t.serial || '').toLowerCase().includes(q) ||
+      serialHit(t.serial, q) ||
       (t.note || '').toLowerCase().includes(q)
     );
   }
@@ -2477,7 +2527,7 @@ function viewTrials() {
   let trialUnits = D.units.filter(u => u.status === 'trial');
   if (q) {
     trialUnits = trialUnits.filter(u =>
-      (u.serial || '').toLowerCase().includes(q) ||
+      serialHit(u.serial, q) ||
       (u.model || '').toLowerCase().includes(q) ||
       (u.note || '').toLowerCase().includes(q)
     );
@@ -2914,7 +2964,7 @@ function viewStock() {
   if (SEARCH.stock) {
     const q = SEARCH.stock.toLowerCase();
     filteredUnits = filteredUnits.filter(u =>
-      (u.serial || '').toLowerCase().includes(q) ||
+      serialHit(u.serial, q) ||
       (u.model || '').toLowerCase().includes(q) ||
       (u.note || '').toLowerCase().includes(q)
     );
@@ -3022,13 +3072,13 @@ async function submitUnit(id) {
   const serial = $('#f_serial').value.trim();
   const status = $('#f_status').value;
   const body = {
-    serial, cost: +$('#f_cost').value || 0,
+    serial, cost: toNum($('#f_cost').value),
     status, note: $('#f_note').value.trim()
   };
   if ($('#f_hqDue')) {
     body.hq_start = $('#f_hqStart').value;
     body.hq_due = $('#f_hqDue').value;
-    body.hq_rent = +$('#f_hqRent').value || 0;
+    body.hq_rent = toNum($('#f_hqRent').value);
   }
   try {
     await api('/api/unit/' + id, { method: 'PATCH', body });
@@ -3109,7 +3159,7 @@ window.submitHqUnit = async () => {
       body: {
         serial, model: window._hqModel(),
         hq_start: $('#hq_start').value, hq_due: $('#hq_due').value,
-        cost: +$('#hq_cost').value || 0, hq_rent: +$('#hq_rent').value || 0,
+        cost: toNum($('#hq_cost').value), hq_rent: toNum($('#hq_rent').value),
         note: $('#hq_note').value.trim()
       }
     });

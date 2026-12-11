@@ -82,6 +82,8 @@ h2.section { font-size: 15px; color: var(--mut); margin: 20px 4px 8px; font-weig
 .amount .sub { font-weight: 400; }
 .pos { color: var(--ok); }
 .neg { color: var(--bad); }
+.serial-hint { color: var(--bad); font-size: 13px; margin-top: 4px; }
+.serial-hint:empty { display: none; }
 
 .badge {
   display: inline-block; padding: 3px 10px; border-radius: 20px; font-size: 13px; font-weight: 600;

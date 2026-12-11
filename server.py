@@ -9,6 +9,7 @@ import secrets
 import sqlite3
 import sys
 import threading
+import unicodedata
 import time
 from functools import wraps
 
@@ -451,10 +452,21 @@ def bad(msg, code=400):
 
 
 def as_int(v, default=0):
+    # 「108,000」、全形數字、$ 與「元」都當成同一個數字；其他無法解析的值回傳 default。
+    if isinstance(v, str):
+        v = re.sub(r"[\s,$元]", "", unicodedata.normalize("NFKC", v))
     try:
         return int(round(float(v)))
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+def norm_serial(v):
+    """貨號一律用這個形式比對與儲存：全形轉半形、去掉所有空白、英文轉大寫。
+    否則「DBH-J25 1100540」和「DBH-J251100540」會被當成兩台機器。"""
+    if not isinstance(v, str):
+        return ""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", v)).upper()
 
 
 # ---------- pages ----------
@@ -986,9 +998,9 @@ def add_purchase():
         
         item_serials = []
         for s in raw_serials:
-            if not isinstance(s, str) or not s.strip():
+            if not isinstance(s, str) or not norm_serial(s):
                 return bad("日期、型號、金額、貨號皆為必填")
-            item_serials.append(s.strip())
+            item_serials.append(norm_serial(s))
             
         n = len(item_serials)
         if n == 0:
@@ -1120,7 +1132,7 @@ def edit_purchase(pid):
             if not isinstance(v, str):
                 con.rollback()
                 return bad("貨號資料格式不正確")
-            new_serial = v.strip()
+            new_serial = norm_serial(v)
             if not new_serial:
                 con.rollback()
                 return bad("貨號不可空白")
@@ -1368,7 +1380,7 @@ def add_sale():
         inserted_ids = []
         for i, u in enumerate(units):
             price = first_price if i == 0 else base
-            serial = (fixes.get(str(u["id"])) or "").strip() or u["serial"]
+            serial = norm_serial(fixes.get(str(u["id"]))) or u["serial"]
             if serial != u["serial"]:
                 if con.execute("SELECT 1 FROM units WHERE serial=? AND user_id=? AND id<>?",
                                (serial, uid, u["id"])).fetchone():
@@ -1424,7 +1436,7 @@ def edit_sale(sid):
     date = (d.get("date") or s["date"]).strip()
     customer = (d.get("customer") or s["customer"]).strip()
     model = (d.get("model") or s["model"]).strip()
-    serial = ((d["serial"] if "serial" in d else s["serial"]) or "").strip()
+    serial = norm_serial((d["serial"] if "serial" in d else s["serial"]) or "")
     price = as_int(d.get("price", s["price"]), s["price"])
     list_price = as_int(d.get("list_price", s["list_price"]), s["list_price"])
     if list_price == price:
@@ -1744,7 +1756,7 @@ def edit_sale_group(gid):
             return bad("群組內找不到指定的銷售列")
         if not isinstance(v, str):
             return bad("貨號資料格式不正確")
-        new_serial = v.strip()
+        new_serial = norm_serial(v)
         if not new_serial:
             return bad("貨號不可空白")
         r_stored = next(r for r in rows if r["id"] == sale_id)
@@ -1939,7 +1951,7 @@ def add_trial():
     rent_type = (d.get("rent_type") or "").strip()
     if rent_type and rent_type not in RENT_TYPES:
         return bad("租類不正確")
-    serial = (d.get("serial") or "").strip()   # optional 貨號, free text
+    serial = norm_serial(d.get("serial") or "")   # optional 貨號, free text
     if len(serial) > 40:
         return bad("貨號過長")
     source = (d.get("source") or "").strip()
@@ -1999,7 +2011,7 @@ def edit_trial(tid):
         return bad("日期格式須為 YYYY-MM-DD")
     if returned == 0:
         ret_date = ""
-    serial = ((d["serial"] if "serial" in d else t["serial"]) or "").strip()
+    serial = norm_serial((d["serial"] if "serial" in d else t["serial"]) or "")
     if len(serial) > 40:
         return bad("貨號過長")
     source = ((d["source"] if "source" in d else t["source"]) or "").strip()
@@ -2142,7 +2154,7 @@ def add_hq_unit():
     """總部月租機沒有進貨單（不是買來的），所以直接開一台 status=trial、source=hq 的機器。"""
     d = request.get_json(silent=True) or {}
     uid = g.data_uid
-    serial = (d.get("serial") or "").strip()
+    serial = norm_serial(d.get("serial") or "")
     if not serial:
         return bad("請填寫貨號")
     if len(serial) > 40:
@@ -2184,7 +2196,7 @@ def edit_unit(uid_):
     u = con.execute("SELECT * FROM units WHERE id=? AND user_id=?", (uid_, owner)).fetchone()
     if not u:
         return bad("找不到機器", 404)
-    serial = ((d.get("serial") or u["serial"]) or "").strip()
+    serial = norm_serial(d.get("serial") or u["serial"])
     note = d.get("note", u["note"])
     cost = as_int(d.get("cost", u["cost"]), u["cost"])
     if cost < 0:
