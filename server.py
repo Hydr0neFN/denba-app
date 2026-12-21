@@ -58,6 +58,43 @@ app.config.update(
 )
 
 
+DATA_HEADER = "X-Denba-Data"
+DATA_LOGIN_PATHS = frozenset({"/api/login", "/api/webauthn/login/complete"})
+DATA_EXCLUDE_PREFIXES = ("/api/webauthn/", "/api/users")
+DATA_EXCLUDE_PATHS = frozenset({
+    "/api/logout",
+    "/api/me/password",
+    "/api/backup-now",
+    "/api/restore",
+})
+
+
+def _wants_data(path):
+    if path in DATA_LOGIN_PATHS:
+        return True
+    if path in DATA_EXCLUDE_PATHS or path.startswith(DATA_EXCLUDE_PREFIXES):
+        return False
+    return True
+
+
+@app.after_request
+def attach_data(resp):
+    if (request.method == "POST"
+            and request.path.startswith("/api/")
+            and request.headers.get(DATA_HEADER) == "1"
+            and 200 <= resp.status_code < 300
+            and resp.is_json
+            and _wants_data(request.path)):
+        user = getattr(g, "user", None)
+        if user is not None:
+            payload = resp.get_json(silent=True)
+            if isinstance(payload, dict) and "error" not in payload and "data" not in payload:
+                payload["data"] = build_data(user)
+                resp.set_data(json.dumps(payload, ensure_ascii=False))
+                resp.mimetype = "application/json"
+    return resp
+
+
 @app.after_request
 def security_headers(resp):
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -577,6 +614,8 @@ def login():
         session.permanent = True
         session["uid"] = user["id"]
         session["tv"] = user["token_ver"]
+        g.user = user
+        g.data_uid = user["shares_with"] or user["id"]
         return jsonify(ok=True, username=user["username"], is_admin=bool(user["is_admin"]))
     login_failed(keys)
     time.sleep(0.6)
@@ -759,6 +798,8 @@ def webauthn_login_complete():
     session.permanent = True
     session["uid"] = user["id"]
     session["tv"] = user["token_ver"]
+    g.user = user
+    g.data_uid = user["shares_with"] or user["id"]
     return jsonify(ok=True, username=user["username"], is_admin=bool(user["is_admin"]))
 
 
@@ -932,13 +973,12 @@ FROM (
 """
 
 
-@app.route("/api/data")
-@auth_required
-def data():
+def build_data(user=None):
+    user = user or g.user
     con = db()
-    uid = g.data_uid
-    return jsonify(
-        me={"username": g.user["username"], "is_admin": bool(g.user["is_admin"])},
+    uid = user["shares_with"] or user["id"]
+    return dict(
+        me={"username": user["username"], "is_admin": bool(user["is_admin"])},
         units=[dict(r) for r in con.execute(
             "SELECT * FROM units WHERE user_id=? ORDER BY model, serial", (uid,))],
         purchases=[dict(r) for r in con.execute(
@@ -965,6 +1005,12 @@ def data():
         agents=[r[0] for r in con.execute(
             "SELECT DISTINCT agent FROM sales WHERE user_id=? AND agent<>'' ORDER BY agent", (uid,))],
     )
+
+
+@app.route("/api/data")
+@auth_required
+def data():
+    return jsonify(build_data())
 
 
 # ---------- purchases ----------
