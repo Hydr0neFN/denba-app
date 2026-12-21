@@ -13,7 +13,7 @@ import unicodedata
 import time
 from functools import wraps
 
-from flask import Flask, g, jsonify, request, send_file, session
+from flask import Flask, Response, g, jsonify, request, send_file, session
 from werkzeug.security import check_password_hash, generate_password_hash
 from webauthn import (
     base64url_to_bytes,
@@ -68,6 +68,13 @@ def security_headers(resp):
     resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
     if request.path.startswith("/api/"):
         resp.headers["Cache-Control"] = "no-store"
+    elif request.path.startswith("/static/") and request.args.get("v"):
+        # ?v=<mtime> is added to the asset links by index(), so a new deploy gets a new URL
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    elif request.path.endswith(".png"):
+        resp.headers["Cache-Control"] = "public, max-age=86400"
+    else:
+        resp.headers["Cache-Control"] = "no-cache"  # html, sw.js, manifest, unversioned js/css
     return resp
 
 
@@ -473,7 +480,12 @@ def norm_serial(v):
 
 @app.route("/")
 def index():
-    return app.send_static_file("index.html")
+    with open(os.path.join(app.static_folder, "index.html"), encoding="utf-8") as f:
+        html = f.read()
+    for name in ("style.css", "app.js"):
+        v = int(os.stat(os.path.join(app.static_folder, name)).st_mtime)
+        html = html.replace(f'/static/{name}"', f'/static/{name}?v={v}"')
+    return Response(html, mimetype="text/html")
 
 
 @app.route("/sw.js")

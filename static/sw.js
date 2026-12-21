@@ -1,4 +1,4 @@
-const V = 'denba-v55';
+const V = 'denba-v56';
 const ASSETS = ['/', '/static/style.css', '/static/app.js', '/static/manifest.json'];
 
 self.addEventListener('install', e => {
@@ -24,6 +24,6 @@ self.addEventListener('fetch', e => {
         caches.open(V).then(c => c.put(e.request, copy));
       }
       return r;
-    }).catch(() => caches.match(e.request))
+    }).catch(() => caches.match(e.request, {ignoreSearch: true}))
   );
 });
