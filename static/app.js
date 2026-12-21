@@ -209,6 +209,8 @@ async function api(path, opts = {}) {
     // 閒置逾時。表單內容先留著 —— 重新登入後原封不動回到畫面上，
     // 免得填到一半的資料因為登出而消失。
     stashOpenForm();
+    // 送出中的按鈕要等這次錯誤處理完才會恢復，所以再存一次，還原後才能按儲存
+    setTimeout(stashOpenForm, 0);
     showLogin();
     checkPasskeyAvailable();
     const err = new Error('unauthorized');
@@ -244,6 +246,7 @@ function restoreStashedForm() {
   const html = _stashedForm;
   _stashedForm = null;
   openModal(html);
+  _modalDirty = true;
   toast('已恢復剛才填到一半的內容');
 }
 function applyData(data, restore = false) {
@@ -285,6 +288,8 @@ function hideLogin() {
 }
 async function doLogin() {
   $('#loginMsg').textContent = '';
+  // 晚到的 passkey challenge 回應會蓋掉登入後的 session cookie，先取消
+  cancelPasskeyPrefetch();
   try {
     const r = await fetch('/api/login', {
       method: 'POST', headers: { 'Content-Type': 'application/json', ...CSRF_H, 'X-Denba-Data': '1' },
@@ -369,6 +374,13 @@ async function checkPasskeyAvailable() {
 let _passkeyOpts = null;
 let _passkeyFetchedAt = 0;
 let _passkeyFetchPromise = null;
+let _passkeyAbort = null;
+let _passkeyFailStatus = 0;
+function cancelPasskeyPrefetch() {
+  if (_passkeyAbort) _passkeyAbort.abort();
+  _passkeyAbort = null;
+  _passkeyFetchPromise = null;
+}
 const PASSKEY_MAX_AGE_MS = 5 * 60 * 1000;
 
 function prefetchPasskeyChallenge(force = false) {
@@ -377,7 +389,11 @@ function prefetchPasskeyChallenge(force = false) {
     return Promise.resolve(_passkeyOpts);
   }
   if (!force && _passkeyFetchPromise) return _passkeyFetchPromise;
-  const p = fetch('/api/webauthn/login/begin', { method: 'POST', headers: CSRF_H })
+  cancelPasskeyPrefetch();
+  const ctl = new AbortController();
+  _passkeyAbort = ctl;
+  _passkeyFailStatus = 0;
+  const p = fetch('/api/webauthn/login/begin', { method: 'POST', headers: CSRF_H, signal: ctl.signal })
     .then(async r1 => {
       if (!r1.ok) {
         const err = new Error('begin failed');
@@ -393,9 +409,9 @@ function prefetchPasskeyChallenge(force = false) {
       _passkeyFetchedAt = Date.now();
       return options;
     })
-    .catch(() => null)
+    .catch(err => { if (_passkeyAbort === ctl) _passkeyFailStatus = err.status || 0; return null; })
     .finally(() => {
-      if (_passkeyFetchPromise === p) _passkeyFetchPromise = null;
+      if (_passkeyFetchPromise === p) { _passkeyFetchPromise = null; _passkeyAbort = null; }
     });
   _passkeyFetchPromise = p;
   return p;
@@ -415,7 +431,10 @@ async function doPasskeyLogin() {
       options = await prefetchPasskeyChallenge(true);
       _passkeyOpts = null;
       _passkeyFetchedAt = 0;
-      if (!options) { $('#loginMsg').textContent = '嘗試次數過多，請稍後再試'; return; }
+      if (!options) {
+        $('#loginMsg').textContent = _passkeyFailStatus === 429 ? '嘗試次數過多，請稍後再試' : '無法連線，請再試一次';
+        return;
+      }
     }
     let assertion;
     try {
@@ -1680,6 +1699,8 @@ function openSaleEditForm(id) {
   window._seSettled = () => settled;
 }
 async function submitSaleEdit(id) {
+  const saveBtn = $('#modalCard .btn.primary[onclick^="submitSaleEdit"]');
+  if (saveBtn && saveBtn.disabled) return;
   const body = {
     date: $('#f_date').value, customer: $('#f_cust').value.trim(),
     model: window._seModel(), serial: $('#f_serial').value.trim(),
@@ -1702,11 +1723,13 @@ async function submitSaleEdit(id) {
     body.settle_date = $('#f_setdate').value;
   }
   try {
+    if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '儲存中…'; }
     const j = await api('/api/sale/' + id, { method: 'PATCH', body });
     closeModal();
     if (!(j && j.data)) await load();
     toast('已儲存');
   } catch(e) { console.error(e); }
+  finally { if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = '儲存'; } }
 }
 
 function openSaleForm(opts = {}) {
@@ -3569,6 +3592,7 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!_hadController || _swReloaded) return;
     if ($('#modal') && !$('#modal').classList.contains('hidden')) return;
+    if (!$('#login').classList.contains('hidden')) return;   // Face ID 或輸入密碼時不要重新整理
     _swReloaded = true;
     location.reload();
   });

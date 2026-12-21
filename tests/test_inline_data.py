@@ -197,3 +197,21 @@ def test_logged_out_request_never_gets_data(client):
     r_bk = client.post("/api/backup-now", json={}, headers=CSRF_DATA)
     assert r_bk.status_code == 401
     assert "data" not in r_bk.get_json()
+
+
+def test_data_error_after_commit_keeps_the_saved_reply(app_ctx, client, monkeypatch):
+    assert login(client).status_code == 200
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("synthetic")
+
+    monkeypatch.setattr(app_ctx, "build_data", boom)
+    r = client.post(
+        "/api/trial",
+        json={"customer": "合成客戶B", "model": "Health", "start_date": "2026-12-01",
+              "end_date": "2026-12-10", "note": "", "source": ""},
+        headers=CSRF_DATA,
+    )
+    assert r.status_code == 200
+    assert r.get_json()["ok"] is True
+    assert "data" not in r.get_json()

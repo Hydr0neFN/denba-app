@@ -89,8 +89,15 @@ def attach_data(resp):
         if user is not None:
             payload = resp.get_json(silent=True)
             if isinstance(payload, dict) and "error" not in payload and "data" not in payload:
-                payload["data"] = build_data(user)
-                resp.set_data(json.dumps(payload, ensure_ascii=False))
+                # The save is already committed. An error here must not turn it into a 500:
+                # the user would tap again and store the row twice. The client reloads instead.
+                try:
+                    payload["data"] = build_data(user)
+                    body = json.dumps(payload, ensure_ascii=False)
+                except Exception:
+                    app.logger.exception("inline data failed for %s", request.path)
+                    return resp
+                resp.set_data(body)
                 resp.mimetype = "application/json"
     return resp
 
