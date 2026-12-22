@@ -16,6 +16,12 @@
 </head>
 <body>
 
+<div id="loading" class="status-screen">載入中…</div>
+<div id="netErr" class="status-screen hidden">
+  <div>連線失敗</div>
+  <button id="retryBtn" type="button" class="btn primary">重試</button>
+</div>
+
 <div id="login" class="login hidden">
   <form id="loginForm" class="login-box" action="/api/login" method="post">
     <div class="login-logo">⚡</div>

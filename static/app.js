@@ -180,7 +180,7 @@ function confirmPreSend(issues) {
 }
 
 async function api(path, opts = {}) {
-  opts.headers = { ...CSRF_H };
+  opts.headers = { ...CSRF_H, ...(opts.headers || {}) };
   if (opts.body) {
     if (hasNaN(opts.body)) {
       errorToast('金額或數量請填數字（可以有逗號）');
@@ -191,6 +191,10 @@ async function api(path, opts = {}) {
     opts.method = opts.method || 'POST';
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(opts.body);
+  }
+  const method = (opts.method || 'GET').toUpperCase();
+  if (method === 'POST' && path.startsWith('/api/')) {
+    opts.headers['X-Denba-Data'] = '1';
   }
   let r;
   try {
@@ -205,12 +209,17 @@ async function api(path, opts = {}) {
     // 閒置逾時。表單內容先留著 —— 重新登入後原封不動回到畫面上，
     // 免得填到一半的資料因為登出而消失。
     stashOpenForm();
+    // 送出中的按鈕要等這次錯誤處理完才會恢復，所以再存一次，還原後才能按儲存
+    setTimeout(stashOpenForm, 0);
     showLogin();
     checkPasskeyAvailable();
-    throw new Error('unauthorized');
+    const err = new Error('unauthorized');
+    err.status = 401;
+    throw err;
   }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) { errorToast(j.error || '發生錯誤'); throw new Error(j.error || r.status); }
+  if (j && j.data) applyData(j.data, false);
   return j;
 }
 
@@ -237,43 +246,73 @@ function restoreStashedForm() {
   const html = _stashedForm;
   _stashedForm = null;
   openModal(html);
+  _modalDirty = true;
   toast('已恢復剛才填到一半的內容');
 }
-async function load() {
-  D = await api('/api/data');
+function applyData(data, restore = false) {
+  D = data;
   $('#whoami').textContent = D.me.username + (D.me.is_admin ? '｜管理員' : '');
   hideLogin();
   render();
-  restoreStashedForm();
+  if (restore) restoreStashedForm();
+}
+async function load() {
+  const data = await api('/api/data');
+  applyData(data, true);
 }
 
 /* ---------- login ---------- */
+function showLoading() {
+  if ($('#loading')) $('#loading').classList.remove('hidden');
+  if ($('#netErr')) $('#netErr').classList.add('hidden');
+  ['#login', '#topbar', '#main', '#tabs', '#fab'].forEach(s => $(s).classList.add('hidden'));
+}
+function showNetError() {
+  if ($('#loading')) $('#loading').classList.add('hidden');
+  if ($('#netErr')) $('#netErr').classList.remove('hidden');
+  ['#login', '#topbar', '#main', '#tabs', '#fab'].forEach(s => $(s).classList.add('hidden'));
+}
 function showLogin() {
+  if ($('#loading')) $('#loading').classList.add('hidden');
+  if ($('#netErr')) $('#netErr').classList.add('hidden');
   $('#login').classList.remove('hidden');
   ['#topbar', '#main', '#tabs', '#fab'].forEach(s => $(s).classList.add('hidden'));
+  prefetchPasskeyChallenge();
   setTimeout(() => ($('#lu').value ? $('#pw') : $('#lu')).focus(), 50);
 }
 function hideLogin() {
+  if ($('#loading')) $('#loading').classList.add('hidden');
+  if ($('#netErr')) $('#netErr').classList.add('hidden');
   $('#login').classList.add('hidden');
   ['#topbar', '#main', '#tabs', '#fab'].forEach(s => $(s).classList.remove('hidden'));
 }
 async function doLogin() {
   $('#loginMsg').textContent = '';
+  // 晚到的 passkey challenge 回應會蓋掉登入後的 session cookie，先取消
+  cancelPasskeyPrefetch();
   try {
     const r = await fetch('/api/login', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', ...CSRF_H },
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...CSRF_H, 'X-Denba-Data': '1' },
       body: JSON.stringify({ username: $('#lu').value.trim(), password: $('#pw').value })
     });
     if (!r.ok) { $('#loginMsg').textContent = '帳號或密碼錯誤'; return; }
+    const j = await r.json().catch(() => ({}));
     $('#pw').value = '';
-    await load();
+    if (j && j.data) applyData(j.data, true);
+    else await load();
   } catch { $('#loginMsg').textContent = '無法連線'; }
 }
 $('#loginForm').addEventListener('submit', e => { e.preventDefault(); doLogin(); });
 $('#lu').addEventListener('keydown', e => {
   if (e.key === 'Enter') { e.preventDefault(); $('#pw').focus(); }
 });
-$('#logoutBtn').onclick = async () => { await fetch('/api/logout', { method: 'POST', headers: CSRF_H }); showLogin(); checkPasskeyAvailable(); };
+$('#logoutBtn').onclick = async () => {
+  await fetch('/api/logout', { method: 'POST', headers: CSRF_H });
+  _passkeyOpts = null;
+  _passkeyFetchedAt = 0;
+  showLogin();
+  checkPasskeyAvailable();
+};
 
 /* 回到前景時重新向伺服器驗證 session。
    閒置逾時由伺服器判定（PERMANENT_SESSION_LIFETIME，滑動 30 分鐘）；
@@ -332,21 +371,78 @@ async function checkPasskeyAvailable() {
 }
 
 /* ---------- passkey login ---------- */
+let _passkeyOpts = null;
+let _passkeyFetchedAt = 0;
+let _passkeyFetchPromise = null;
+let _passkeyAbort = null;
+let _passkeyFailStatus = 0;
+function cancelPasskeyPrefetch() {
+  if (_passkeyAbort) _passkeyAbort.abort();
+  _passkeyAbort = null;
+  _passkeyFetchPromise = null;
+}
+const PASSKEY_MAX_AGE_MS = 5 * 60 * 1000;
+
+function prefetchPasskeyChallenge(force = false) {
+  if (!window.PublicKeyCredential) return Promise.resolve(null);
+  if (!force && _passkeyOpts && (Date.now() - _passkeyFetchedAt < PASSKEY_MAX_AGE_MS)) {
+    return Promise.resolve(_passkeyOpts);
+  }
+  if (!force && _passkeyFetchPromise) return _passkeyFetchPromise;
+  cancelPasskeyPrefetch();
+  const ctl = new AbortController();
+  _passkeyAbort = ctl;
+  _passkeyFailStatus = 0;
+  const p = fetch('/api/webauthn/login/begin', { method: 'POST', headers: CSRF_H, signal: ctl.signal })
+    .then(async r1 => {
+      if (!r1.ok) {
+        const err = new Error('begin failed');
+        err.status = r1.status;
+        throw err;
+      }
+      const options = await r1.json();
+      options.challenge = b64u2buf(options.challenge);
+      if (options.allowCredentials) {
+        options.allowCredentials = options.allowCredentials.map(c => ({ ...c, id: b64u2buf(c.id) }));
+      }
+      _passkeyOpts = options;
+      _passkeyFetchedAt = Date.now();
+      return options;
+    })
+    .catch(err => { if (_passkeyAbort === ctl) _passkeyFailStatus = err.status || 0; return null; })
+    .finally(() => {
+      if (_passkeyFetchPromise === p) { _passkeyFetchPromise = null; _passkeyAbort = null; }
+    });
+  _passkeyFetchPromise = p;
+  return p;
+}
+
 async function doPasskeyLogin() {
   $('#loginMsg').textContent = '';
   try {
-    const r1 = await fetch('/api/webauthn/login/begin', { method: 'POST', headers: CSRF_H });
-    if (!r1.ok) { $('#loginMsg').textContent = '嘗試次數過多，請稍後再試'; return; }
-    const options = await r1.json();
-    options.challenge = b64u2buf(options.challenge);
-    if (options.allowCredentials) {
-      options.allowCredentials = options.allowCredentials.map(c => ({ ...c, id: b64u2buf(c.id) }));
+    let options = null;
+    if (_passkeyOpts && (Date.now() - _passkeyFetchedAt < PASSKEY_MAX_AGE_MS)) {
+      options = _passkeyOpts;
+      _passkeyOpts = null;
+      _passkeyFetchedAt = 0;
+    } else {
+      _passkeyOpts = null;
+      _passkeyFetchedAt = 0;
+      options = await prefetchPasskeyChallenge(true);
+      _passkeyOpts = null;
+      _passkeyFetchedAt = 0;
+      if (!options) {
+        $('#loginMsg').textContent = _passkeyFailStatus === 429 ? '嘗試次數過多，請稍後再試' : '無法連線，請再試一次';
+        return;
+      }
     }
     let assertion;
     try {
       assertion = await navigator.credentials.get({ publicKey: options });
     } catch (e) {
-      return; // user cancelled biometric prompt
+      // user cancelled biometric prompt; fetch a fresh challenge for the next tap
+      prefetchPasskeyChallenge(true);
+      return;
     }
     const body = {
       id: assertion.id,
@@ -360,10 +456,17 @@ async function doPasskeyLogin() {
       }
     };
     const r2 = await fetch('/api/webauthn/login/complete', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', ...CSRF_H }, body: JSON.stringify({ credential: body })
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...CSRF_H, 'X-Denba-Data': '1' },
+      body: JSON.stringify({ credential: body })
     });
-    if (!r2.ok) { $('#loginMsg').textContent = '驗證失敗'; return; }
-    await load();
+    if (!r2.ok) {
+      $('#loginMsg').textContent = '驗證失敗';
+      prefetchPasskeyChallenge(true);
+      return;
+    }
+    const j = await r2.json().catch(() => ({}));
+    if (j && j.data) applyData(j.data, true);
+    else await load();
   } catch { $('#loginMsg').textContent = '無法連線'; }
 }
 if ($('#passkeyBtn')) $('#passkeyBtn').onclick = doPasskeyLogin;
@@ -494,7 +597,7 @@ async function restoreBackup(type, index) {
   const j = await api('/api/restore', { method: 'POST', body: { name } });
   alert('已還原完成。\n原本的資料已保存為：' + j.pre_restore);
   closeModal();
-  await load();
+  if (!(j && j.data)) await load();
 }
 function openChangePw() {
   openModal(`<h2>修改密碼</h2>
@@ -574,14 +677,18 @@ async function deleteUser(id) {
 }
 
 /* ---------- modal ---------- */
+let _modalDirty = false;
 function openModal(html) {
   lastActiveElement = document.activeElement;
+  _modalDirty = false;
   const card = $('#modalCard');
   card.innerHTML = html;
   $('#modal').classList.remove('hidden');
+  syncViewport();
   card.focus();
 }
 function closeModal() {
+  _modalDirty = false;
   $('#modal').classList.add('hidden');
   $('#modalCard').innerHTML = '';
   if (lastActiveElement) {
@@ -589,8 +696,69 @@ function closeModal() {
     lastActiveElement = null;
   }
 }
+function requestCloseModal() {
+  if (_modalDirty && !confirm('放棄剛才填的內容？')) return;
+  closeModal();
+}
+const _modalCardEl = $('#modalCard');
+_modalCardEl.addEventListener('input', () => { _modalDirty = true; });
+_modalCardEl.addEventListener('change', () => { _modalDirty = true; });
+_modalCardEl.addEventListener('click', e => {
+  if (e.target.closest('.unit-chips button, .seg button')) _modalDirty = true;
+});
 // 點外圍灰底關閉：iPad 上不必捲到表單最下面才找得到「取消」
-$('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
+$('#modal').addEventListener('click', e => { if (e.target.id === 'modal') requestCloseModal(); });
+
+/* iOS 軟體鍵盤適配：用 visualViewport 更新底抽屜高度與偏移，focusin 時只在 .modal-card 內捲動 */
+function syncViewport() {
+  const modal = $('#modal');
+  if (!modal) return;
+  const vv = window.visualViewport;
+  if (vv) {
+    modal.style.setProperty('--vvh', `${Math.round(vv.height)}px`);
+    modal.style.setProperty('--vvt', `${Math.round(vv.offsetTop)}px`);
+  } else {
+    modal.style.setProperty('--vvh', `${window.innerHeight}px`);
+    modal.style.setProperty('--vvt', '0px');
+  }
+}
+function scrollFieldIntoModal(el) {
+  const card = $('#modalCard');
+  if (!card || !el || !card.contains(el)) return;
+  if (!el.matches('input, select, textarea')) return;
+  const cardRect = card.getBoundingClientRect();
+  const elRect = el.getBoundingClientRect();
+  const pad = 16;
+  if (elRect.bottom > cardRect.bottom - pad) {
+    card.scrollTop += elRect.bottom - (cardRect.bottom - pad);
+  } else if (elRect.top < cardRect.top + pad) {
+    card.scrollTop -= (cardRect.top + pad) - elRect.top;
+  }
+}
+if (window.visualViewport) {
+  let _vvRaf = 0;
+  const onVv = () => {
+    if (_vvRaf) return;
+    _vvRaf = requestAnimationFrame(() => {
+      _vvRaf = 0;
+      syncViewport();
+      if (!$('#modal').classList.contains('hidden')) {
+        scrollFieldIntoModal(document.activeElement);
+      }
+    });
+  };
+  window.visualViewport.addEventListener('resize', onVv);
+  window.visualViewport.addEventListener('scroll', onVv);
+}
+window.addEventListener('resize', syncViewport);
+syncViewport();
+_modalCardEl.addEventListener('focusin', e => {
+  syncViewport();
+  setTimeout(() => {
+    syncViewport();
+    scrollFieldIntoModal(e.target);
+  }, 300);
+});
 
 /* 短暫提示。存檔後畫面只是靜靜重畫，機器又可能因為換了狀態而從當頁消失，
    沒有回饋會讓人以為沒存到。 */
@@ -600,14 +768,17 @@ function toast(msg, kind = '') {
   if (!el) {
     el = document.createElement('div');
     el.id = 'toast';
+    el.addEventListener('click', () => { clearTimeout(_toastTimer); el.classList.remove('show'); });
     document.body.appendChild(el);
   }
   el.textContent = msg;
   el.classList.toggle('bad', kind === 'bad');
   el.classList.add('show');
   clearTimeout(_toastTimer);
-  // 錯誤訊息留久一點，才有時間讀完
-  _toastTimer = setTimeout(() => el.classList.remove('show'), kind === 'bad' ? 4500 : 2200);
+  // 錯誤訊息不自動消失，點一下才關閉
+  if (kind !== 'bad') {
+    _toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  }
 }
 /* 錯誤改用 toast 而非 alert()：alert 會鎖住整個畫面，還要多按一次「確定」，
    而且在 iPad 上會蓋掉正在填的表單。 */
@@ -827,8 +998,8 @@ async function delSale(id) {
     ? `刪除這筆銷售？\n\n${what}此筆為居間特許且有保證金：機器會改回「特許持機中」，保證金紀錄保留。`
     : `刪除這筆銷售？\n\n${what}機器會回到庫存。`;
   if (!confirm(msg)) return;
-  await api('/api/sale/' + id, { method: 'DELETE' });
-  await load();
+  const j = await api('/api/sale/' + id, { method: 'DELETE' });
+  if (!(j && j.data)) await load();
 }
 async function delSaleGroup(gid) {
   const gRows = D.sales.filter(s => s.group_id === gid);
@@ -842,20 +1013,24 @@ async function delSaleGroup(gid) {
     : `機器會回到庫存。`;
   const msg = `注意：將同時刪除 ${n} 台機器的銷售紀錄。\n${outcomeLine}`;
   if (!confirm(msg)) return;
-  await api('/api/sale-group/' + gid, { method: 'DELETE' });
-  await load();
+  const j = await api('/api/sale-group/' + gid, { method: 'DELETE' });
+  if (!(j && j.data)) await load();
 }
 window.doSettleSale = async (id) => {
   const btn = $('#confirmSettleBtn');
   if (btn.disabled) return;
+  const orig = btn.textContent;
   btn.disabled = true;
+  btn.textContent = '儲存中…';
   try {
     const settle_date = $('#settle_date_input').value;
-    await api('/api/sale/' + id, { method: 'PATCH', body: { settled: 1, settle_date } });
+    const j = await api('/api/sale/' + id, { method: 'PATCH', body: { settled: 1, settle_date } });
     closeModal();
-    await load();
+    if (!(j && j.data)) await load();
+    toast('已儲存');
   } catch (e) {
     btn.disabled = false;
+    btn.textContent = orig;
   }
 };
 function settleSale(id) {
@@ -876,7 +1051,7 @@ function settleSale(id) {
       <input id="settle_date_input" type="date" value="${d}">
     </div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       <button class="btn primary" id="confirmSettleBtn" onclick="doSettleSale(${id})">確認結清 ${fmt(payout)}</button>
     </div>`);
 }
@@ -899,20 +1074,24 @@ function settleSaleGroup(gid) {
       <input id="settle_group_date_input" type="date" value="${d}">
     </div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       <button class="btn primary" id="confirmGroupSettleBtn">確認結清 ${fmt(payout)}</button>
     </div>`);
   $('#confirmGroupSettleBtn').onclick = async () => {
     const btn = $('#confirmGroupSettleBtn');
     if (btn.disabled) return;
+    const orig = btn.textContent;
     btn.disabled = true;
+    btn.textContent = '儲存中…';
     try {
       const settle_date = $('#settle_group_date_input').value;
-      await api('/api/sale-group/' + gid + '/settle', { method: 'POST', body: { settle_date } });
+      const j = await api('/api/sale-group/' + gid + '/settle', { method: 'POST', body: { settle_date } });
       closeModal();
-      await load();
+      if (!(j && j.data)) await load();
+      toast('已儲存');
     } catch (e) {
       btn.disabled = false;
+      btn.textContent = orig;
     }
   };
 }
@@ -986,7 +1165,7 @@ function openSaleGroupEditForm(gid) {
     <div id="f_units_list" style="display:flex;flex-direction:column;gap:12px"></div>
     <div class="preview" id="f_preview"></div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       <button class="btn primary" id="f_submit_btn" onclick="submitSaleGroupEdit(${gid})">儲存</button>
     </div>
     ${deleteZone(`delSaleGroup(${gid})`, `刪除這筆銷售（${gRows.length} 台）`,
@@ -1267,13 +1446,17 @@ async function submitSaleGroupEdit(gid) {
     serials[rid] = inp.value.trim();
   });
   body.serials = serials;
+  const orig = btn.textContent;
+  btn.textContent = '儲存中…';
   try {
-    await api('/api/sale-group/' + gid, { method: 'PATCH', body });
+    const j = await api('/api/sale-group/' + gid, { method: 'PATCH', body });
     closeModal();
-    await load();
+    if (!(j && j.data)) await load();
+    toast('已儲存');
   } catch (e) {
     console.error(e);
     btn.disabled = false;
+    btn.textContent = orig;
   }
 }
 window.doSettleAgent = async (idx) => {
@@ -1282,15 +1465,18 @@ window.doSettleAgent = async (idx) => {
   const agent = a.agent;
   const btn = $('#confirmAgentSettleBtn');
   if (btn.disabled) return;
+  const orig = btn.textContent;
   btn.disabled = true;
+  btn.textContent = '儲存中…';
   try {
     const settle_date = $('#agent_settle_date_input').value;
     const j = await api('/api/settle-agent', { body: { agent, settle_date } });
     toast('已結清 ' + j.count + ' 筆');
     closeModal();
-    await load();
+    if (!(j && j.data)) await load();
   } catch (e) {
     btn.disabled = false;
+    btn.textContent = orig;
   }
 };
 function settleAgentIdx(idx) {
@@ -1311,7 +1497,7 @@ function settleAgentIdx(idx) {
       <input id="agent_settle_date_input" type="date" value="${today()}">
     </div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       <button class="btn primary" id="confirmAgentSettleBtn" onclick="doSettleAgent(${idx})">確認全部結清 ${fmt(total)}</button>
     </div>`);
 }
@@ -1374,7 +1560,7 @@ function openSaleEditForm(id) {
     </div>
     <div class="preview" id="f_preview"></div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       <button class="btn primary" onclick="submitSaleEdit(${s.id})">儲存</button>
     </div>
     ${deleteZone(`delSale(${s.id})`, '刪除這筆銷售', '機器會回到庫存')}`);
@@ -1513,6 +1699,8 @@ function openSaleEditForm(id) {
   window._seSettled = () => settled;
 }
 async function submitSaleEdit(id) {
+  const saveBtn = $('#modalCard .btn.primary[onclick^="submitSaleEdit"]');
+  if (saveBtn && saveBtn.disabled) return;
   const body = {
     date: $('#f_date').value, customer: $('#f_cust').value.trim(),
     model: window._seModel(), serial: $('#f_serial').value.trim(),
@@ -1534,7 +1722,14 @@ async function submitSaleEdit(id) {
     body.settled = window._seSettled();
     body.settle_date = $('#f_setdate').value;
   }
-  try { await api('/api/sale/' + id, { method: 'PATCH', body }); closeModal(); await load(); } catch(e) { console.error(e); }
+  try {
+    if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '儲存中…'; }
+    const j = await api('/api/sale/' + id, { method: 'PATCH', body });
+    closeModal();
+    if (!(j && j.data)) await load();
+    toast('已儲存');
+  } catch(e) { console.error(e); }
+  finally { if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = '儲存'; } }
 }
 
 function openSaleForm(opts = {}) {
@@ -1576,7 +1771,7 @@ function openSaleForm(opts = {}) {
     </div>
     <div class="preview" id="f_preview"></div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       <button class="btn primary" id="s_save" onclick="submitSale()">儲存</button>
     </div>`);
   let model = 'ALL';
@@ -1785,7 +1980,8 @@ function openSaleForm(opts = {}) {
 async function submitSale() {
   const saveBtn = $('#s_save');
   if (saveBtn && saveBtn.disabled) return;
-  if (saveBtn) saveBtn.disabled = true;
+  const origText = saveBtn ? saveBtn.textContent : '';
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '儲存中…'; }
   try {
   const sel = window._saleSel;
   const body = {
@@ -1815,10 +2011,12 @@ async function submitSale() {
       errorToast('折讓過大：預扣稅款與補充保費已超過折後佣金'); return;
     }
   }
-  await api('/api/sale', { body });
-  closeModal(); await load();
+  const j = await api('/api/sale', { body });
+  closeModal();
+  if (!(j && j.data)) await load();
+  toast('已儲存');
   } finally {
-    if (saveBtn) saveBtn.disabled = false;
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = origText; }
   }
 }
 
@@ -1826,8 +2024,8 @@ async function submitSale() {
 function openSaleFormFromConsign(id) { openSaleForm({ consignId: id }); }
 async function delConsign(id) {
   if (!confirm('取消特許領機？機器將回到庫存。\n（保證金退還請自行處理，本紀錄將移除）')) return;
-  await api('/api/consign/' + id, { method: 'DELETE' });
-  await load();
+  const j = await api('/api/consign/' + id, { method: 'DELETE' });
+  if (!(j && j.data)) await load();
 }
 async function returnConsign(id) {
   const c = D.consignments.find(x => x.id === id);
@@ -1835,8 +2033,8 @@ async function returnConsign(id) {
   const amt = prompt('退款金額（預設＝保證金）', c.deposit);
   if (amt === null) return;
   if (!confirm(`確認退回？機器回到庫存，退款 ${fmt(toNum(amt))}（記於今日）`)) return;
-  await api('/api/consign/' + id + '/return', { body: { refund_amount: toNum(amt) } });
-  await load();
+  const j = await api('/api/consign/' + id + '/return', { body: { refund_amount: toNum(amt) } });
+  if (!(j && j.data)) await load();
 }
 function openConsignForm() {
   const avail = D.units.filter(u => u.status === 'in_stock');
@@ -1855,7 +2053,7 @@ function openConsignForm() {
     </div>
     <div class="preview" id="f_preview"></div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       <button class="btn primary" id="c_save" onclick="submitConsign()">儲存</button>
     </div>`);
   let model = 'ALL';
@@ -1893,18 +2091,21 @@ function openConsignForm() {
 async function submitConsign() {
   const saveBtn = $('#c_save');
   if (saveBtn && saveBtn.disabled) return;
-  if (saveBtn) saveBtn.disabled = true;
+  const origText = saveBtn ? saveBtn.textContent : '';
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '儲存中…'; }
   try {
-  await api('/api/consign', {
+  const j = await api('/api/consign', {
     body: {
       agent: $('#f_agent').value.trim(), unit_id: window._cnSel(),
       deposit: toNum($('#f_deposit').value), deposit_date: $('#f_depdate').value,
       note: $('#f_note').value.trim()
     }
   });
-  closeModal(); await load();
+  closeModal();
+  if (!(j && j.data)) await load();
+  toast('已儲存');
   } finally {
-    if (saveBtn) saveBtn.disabled = false;
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = origText; }
   }
 }
 function openConsignEditForm(id) {
@@ -1924,21 +2125,23 @@ function openConsignEditForm(id) {
       <div class="field"><label>備註</label><input id="f_note" value="${esc(c.note)}"></div>
     </div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       <button class="btn primary" onclick="submitConsignEdit(${c.id})">儲存</button>
     </div>
     ${deleteZone(`delConsign(${c.id})`, '取消這筆特許領機',
       '機器會回到庫存；保證金退還請自行處理')}`);
 }
 async function submitConsignEdit(id) {
-  await api('/api/consign/' + id, {
+  const j = await api('/api/consign/' + id, {
     method: 'PATCH',
     body: {
       agent: $('#f_agent').value.trim(), deposit: toNum($('#f_deposit').value),
       deposit_date: $('#f_depdate').value, note: $('#f_note').value.trim()
     }
   });
-  closeModal(); await load();
+  closeModal();
+  if (!(j && j.data)) await load();
+  toast('已儲存');
 }
 
 /* ---------- purchases ---------- */
@@ -2009,8 +2212,8 @@ async function delPurchase(id) {
   const p = D.purchases.find(x => x.id === id);
   const what = p ? `${p.date}｜${p.model} ${p.qty} 台｜${fmt(p.total)}\n\n` : '';
   if (!confirm(`刪除這筆進貨？\n\n${what}其下的機器貨號會一併刪除（已售出者無法刪）。此動作無法復原。`)) return;
-  await api('/api/purchase/' + id, { method: 'DELETE' });
-  await load();
+  const j = await api('/api/purchase/' + id, { method: 'DELETE' });
+  if (!(j && j.data)) await load();
 }
 
 function openPurchaseEditForm(id) {
@@ -2047,7 +2250,7 @@ function openPurchaseEditForm(id) {
     <div class="field"><label>備註</label><input id="f_note" value="${esc(p.note)}"></div>
     <div class="preview" id="f_preview"></div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       <button class="btn primary" id="pe_save" onclick="submitPurchaseEdit(${p.id})">儲存</button>
     </div>
     ${deleteZone(`delPurchase(${p.id})`, '刪除這筆進貨',
@@ -2169,10 +2372,11 @@ function openSplitForm(id) {
 
     const confirmBtn = $('#split_confirm');
     if (confirmBtn && confirmBtn.disabled) return;
-    if (confirmBtn) confirmBtn.disabled = true;
+    const origText = confirmBtn ? confirmBtn.textContent : '';
+    if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = '儲存中…'; }
     
     try {
-      await api(`/api/purchase/${id}/split`, {
+      const j = await api(`/api/purchase/${id}/split`, {
         body: {
           items: splitRows.map(r => ({
             model: r.model,
@@ -2182,9 +2386,10 @@ function openSplitForm(id) {
         }
       });
       closeModal();
-      await load();
+      if (!(j && j.data)) await load();
+      toast('已儲存');
     } finally {
-      if (confirmBtn) confirmBtn.disabled = false;
+      if (confirmBtn) { confirmBtn.disabled = false; confirmBtn.textContent = origText; }
     }
   };
 
@@ -2209,7 +2414,8 @@ async function submitPurchaseEdit(id) {
   }
   const saveBtn = $('#pe_save');
   if (saveBtn && saveBtn.disabled) return;
-  if (saveBtn) saveBtn.disabled = true;
+  const origText = saveBtn ? saveBtn.textContent : '';
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '儲存中…'; }
   try {
     const serials = {};
     for (const inp of inputs) {
@@ -2230,14 +2436,15 @@ async function submitPurchaseEdit(id) {
     if (Object.keys(serials).length > 0) {
       body.serials = serials;
     }
-    await api('/api/purchase/' + id, {
+    const j = await api('/api/purchase/' + id, {
       method: 'PATCH',
       body: body
     });
     closeModal();
-    await load();
+    if (!(j && j.data)) await load();
+    toast('已儲存');
   } finally {
-    if (saveBtn) saveBtn.disabled = false;
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = origText; }
   }
 }
 function openPurchaseForm() {
@@ -2250,7 +2457,7 @@ function openPurchaseForm() {
     <button class="btn" style="width:100%;margin-bottom:16px;min-height:44px;" onclick="addPurchaseBlock(event)">＋ 加另一個型號</button>
     <div class="field"><label>備註（選填）</label><input id="f_note" placeholder="供應商、發票號碼…"></div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       <button class="btn primary" id="p_save" onclick="submitPurchase()">儲存</button>
     </div>`);
 
@@ -2304,7 +2511,7 @@ function openPurchaseForm() {
             <div class="field"><label>金額（此型號總額）</label><input id="f_total_${idx}" type="text" inputmode="numeric" placeholder="0" value="${esc(b.total || '')}"></div>
           </div>
           <div class="field">
-            <label>貨號（每台一個）<button class="btn" style="min-height:34px;padding:4px 12px;font-size:14px;margin-left:8px" onclick="autoSerialsBlock(${idx})">自動產生</button></label>
+            <label>貨號（每台一個）<button class="btn" style="min-height:44px;padding:8px 14px;font-size:14px;margin-left:8px" onclick="autoSerialsBlock(${idx})">自動產生</button></label>
             <div id="f_serials_${idx}">
               ${Array.from({ length: b.qty }, (_, i) =>
                 `<input class="serial-in" style="margin-bottom:8px" placeholder="第 ${i + 1} 台貨號" value="${esc(b.serials[i] || '')}">`
@@ -2428,9 +2635,10 @@ function openPurchaseForm() {
 
     const saveBtn = $('#p_save');
     if (saveBtn && saveBtn.disabled) return;
-    if (saveBtn) saveBtn.disabled = true;
+    const origText = saveBtn ? saveBtn.textContent : '';
+    if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '儲存中…'; }
     try {
-      await api('/api/purchase', {
+      const j = await api('/api/purchase', {
         body: {
           date: $('#f_date').value,
           status: ptype,
@@ -2443,9 +2651,10 @@ function openPurchaseForm() {
         }
       });
       closeModal();
-      await load();
+      if (!(j && j.data)) await load();
+      toast('已儲存');
     } finally {
-      if (saveBtn) saveBtn.disabled = false;
+      if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = origText; }
     }
   };
 
@@ -2714,16 +2923,20 @@ function setTrialFilter(k) { trialFilter = k; render(); }
 window.doReturnTrial = async (id) => {
   const btn = $('#confirmReturnBtn');
   if (btn.disabled) return;
+  const orig = btn.textContent;
   btn.disabled = true;
+  btn.textContent = '儲存中…';
   try {
     const return_date = $('#ret_date').value;
-    await api(`/api/trial/${id}/return`, {
+    const j = await api(`/api/trial/${id}/return`, {
       body: { return_date }
     });
     closeModal();
-    await load();
+    if (!(j && j.data)) await load();
+    toast('已儲存');
   } catch (e) {
     btn.disabled = false;
+    btn.textContent = orig;
   }
 };
 function returnTrial(id) {
@@ -2736,7 +2949,7 @@ function returnTrial(id) {
       <input id="ret_date" type="date" value="${today()}">
     </div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       <button class="btn primary" id="confirmReturnBtn" onclick="doReturnTrial(${id})">確認歸還</button>
     </div>`);
 }
@@ -2757,7 +2970,7 @@ function openStartRentForm(id) {
       <div class="field"><label>結束</label><input id="f_end" type="date" value="${plus30}"></div>
     </div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       <button class="btn primary" onclick="submitStartRent(${t.id})">開始租借</button>
     </div>`);
   
@@ -2794,7 +3007,7 @@ function openStartRentForm(id) {
   window._srSerial = setupSerialChips(t.serial);
 }
 async function submitStartRent(id) {
-  await api('/api/trial/' + id, {
+  const j = await api('/api/trial/' + id, {
     method: 'PATCH',
     body: {
       rent_type: window._srRentType(),
@@ -2803,7 +3016,9 @@ async function submitStartRent(id) {
       end_date: $('#f_end').value
     }
   });
-  closeModal(); await load();
+  closeModal();
+  if (!(j && j.data)) await load();
+  toast('已儲存');
 }
 
 
@@ -2836,7 +3051,7 @@ function openTrialEditForm(id) {
     </div>
     <div class="field"><label>備註</label><input id="f_note" value="${esc(t.note)}"></div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       <button class="btn primary" onclick="submitTrialEdit(${t.id})">儲存</button>
     </div>
     ${deleteZone(`delTrial(${t.id})`, '刪除這筆試用／出租紀錄',
@@ -2873,9 +3088,10 @@ function openTrialEditForm(id) {
 }
 async function submitTrialEdit(id) {
   const saveBtn = $('#modalCard button.primary');
-  if (saveBtn) saveBtn.disabled = true;
+  const origText = saveBtn ? saveBtn.textContent : '';
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '儲存中…'; }
   try {
-    await api('/api/trial/' + id, {
+    const j = await api('/api/trial/' + id, {
       method: 'PATCH',
       body: {
         customer: $('#f_cust').value.trim(), model: window._teModel(),
@@ -2886,9 +3102,11 @@ async function submitTrialEdit(id) {
         return_date: $('#f_retdate').value
       }
     });
-    closeModal(); await load();
+    closeModal();
+    if (!(j && j.data)) await load();
+    toast('已儲存');
   } finally {
-    if (saveBtn) saveBtn.disabled = false;
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = origText; }
   }
 }
 async function delTrial(id) {
@@ -2898,8 +3116,8 @@ async function delTrial(id) {
   const who = `${t.customer || '（無客戶）'}｜${t.model || '？'}` +
     (t.start_date ? `｜${t.start_date}` : '');
   if (!confirm(`刪除這筆試用／出租紀錄？\n\n${who}\n\n此動作無法復原。若機器已還，請改按「歸還」。`)) return;
-  await api('/api/trial/' + id, { method: 'DELETE' });
-  await load();
+  const j = await api('/api/trial/' + id, { method: 'DELETE' });
+  if (!(j && j.data)) await load();
   toast('已刪除該筆紀錄');
 }
 function openTrialForm() {
@@ -2925,7 +3143,7 @@ function openTrialForm() {
     </div>
     <div class="field"><label>備註（選填）</label><input id="f_note" placeholder="總部月租、自有機…"></div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       <button class="btn primary" id="t_save" onclick="submitTrial()">儲存</button>
     </div>`);
   let model = 'Standard';
@@ -2991,9 +3209,10 @@ function openTrialForm() {
 async function submitTrial() {
   const saveBtn = $('#t_save');
   if (saveBtn && saveBtn.disabled) return;
-  if (saveBtn) saveBtn.disabled = true;
+  const origText = saveBtn ? saveBtn.textContent : '';
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '儲存中…'; }
   try {
-  await api('/api/trial', {
+  const j = await api('/api/trial', {
     body: {
       customer: $('#f_cust').value.trim(), model: window._tModel(),
       serial: window._tSerial(),
@@ -3002,9 +3221,11 @@ async function submitTrial() {
       source: segValue('#f_source')
     }
   });
-  closeModal(); await load();
+  closeModal();
+  if (!(j && j.data)) await load();
+  toast('已儲存');
   } finally {
-    if (saveBtn) saveBtn.disabled = false;
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = origText; }
   }
 }
 
@@ -3092,7 +3313,7 @@ function openUnitForm(id) {
     ${statusField}
     <div class="field"><label>備註</label><input id="f_note" value="${esc(u.note)}" ${editable ? '' : 'disabled'}></div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       ${isHq ? `<button class="btn danger" onclick="returnHqUnit(${u.id})">已還總部</button>` : ''}
       ${editable ? `<button class="btn primary" id="saveUnitBtn" onclick="submitUnit(${u.id})">儲存</button>` : ''}
     </div>
@@ -3117,9 +3338,11 @@ function openUnitForm(id) {
 }
 async function submitUnit(id) {
   const saveBtn = $('#saveUnitBtn');
+  const origText = saveBtn ? saveBtn.textContent : '';
   if (saveBtn) {
     if (saveBtn.disabled) return;
     saveBtn.disabled = true;
+    saveBtn.textContent = '儲存中…';
   }
   const before = D.units.find(x => x.id === id);
   const wasStatus = before ? before.status : '';
@@ -3135,14 +3358,15 @@ async function submitUnit(id) {
     body.hq_rent = toNum($('#f_hqRent').value);
   }
   try {
-    await api('/api/unit/' + id, { method: 'PATCH', body });
-    closeModal(); await load();
+    const j = await api('/api/unit/' + id, { method: 'PATCH', body });
+    closeModal();
+    if (!(j && j.data)) await load();
     // 換了狀態的話講清楚它去了哪一頁，否則它只是從這頁消失
     toast(status !== wasStatus
       ? `${serial} 已改為${STATUS_LABEL[status]}${status === 'trial' ? '（在「試用」頁）' : status === 'in_stock' ? '（在「庫存」頁）' : ''}`
       : `${serial} 已儲存`);
   } catch (e) {
-    if (saveBtn) saveBtn.disabled = false;
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = origText; }
   }
 }
 
@@ -3159,9 +3383,9 @@ window.delUnit = async (id) => {
     errorToast('貨號不符，未刪除');
     return;
   }
-  await api('/api/unit/' + id, { method: 'DELETE' });
+  const j = await api('/api/unit/' + id, { method: 'DELETE' });
   closeModal();
-  await load();
+  if (!(j && j.data)) await load();
   toast(`${u.serial} 已刪除`);
 };
 
@@ -3170,9 +3394,9 @@ window.returnHqUnit = async (id) => {
   const u = D.units.find(x => x.id === id);
   if (!u) return;
   if (!confirm(`確認 ${u.serial} 已還給總部？\n還機後不會再出現在試用機台。`)) return;
-  await api('/api/unit/' + id, { method: 'PATCH', body: { status: 'retired' } });
+  const j = await api('/api/unit/' + id, { method: 'PATCH', body: { status: 'retired' } });
   closeModal();
-  await load();
+  if (!(j && j.data)) await load();
   toast(`${u.serial} 已還總部`);
 };
 
@@ -3193,7 +3417,7 @@ window.openHqUnitForm = () => {
     </div>
     <div class="field"><label>備註（選填）</label><input id="hq_note"></div>
     <div class="form-actions">
-      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn" onclick="requestCloseModal()">取消</button>
       <button class="btn primary" id="hqSaveBtn" onclick="submitHqUnit()">儲存</button>
     </div>`);
   let model = MODELS[1];
@@ -3206,10 +3430,12 @@ window.openHqUnitForm = () => {
 window.submitHqUnit = async () => {
   const btn = $('#hqSaveBtn');
   if (btn.disabled) return;
-  btn.disabled = true;
   const serial = $('#hq_serial').value.trim();
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '儲存中…';
   try {
-    await api('/api/unit/hq', {
+    const j = await api('/api/unit/hq', {
       body: {
         serial, model: window._hqModel(),
         hq_start: $('#hq_start').value, hq_due: $('#hq_due').value,
@@ -3218,10 +3444,11 @@ window.submitHqUnit = async () => {
       }
     });
     closeModal();
-    await load();
+    if (!(j && j.data)) await load();
     toast(`${serial} 已加入試用機台（總部月租）`);
   } catch (e) {
     btn.disabled = false;
+    btn.textContent = orig;
   }
 };
 
@@ -3359,5 +3586,30 @@ function viewReport() {
 }
 
 /* ---------- boot ---------- */
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
-load().catch(() => { showLogin(); checkPasskeyAvailable(); });
+if ('serviceWorker' in navigator) {
+  let _swReloaded = false;
+  const _hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!_hadController || _swReloaded) return;
+    if ($('#modal') && !$('#modal').classList.contains('hidden')) return;
+    if (!$('#login').classList.contains('hidden')) return;   // Face ID 或輸入密碼時不要重新整理
+    _swReloaded = true;
+    location.reload();
+  });
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+async function boot() {
+  showLoading();
+  try {
+    await load();
+  } catch (err) {
+    if (err && err.status === 401) {
+      showLogin();
+      checkPasskeyAvailable();
+    } else {
+      showNetError();
+    }
+  }
+}
+if ($('#retryBtn')) $('#retryBtn').onclick = () => boot();
+boot();
