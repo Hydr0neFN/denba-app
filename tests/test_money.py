@@ -169,6 +169,24 @@ def test_half_up_sweep_matches_integer_formulas(app_ctx):
     assert not mismatches, f"{len(mismatches)} mismatches, first 10: {mismatches[:10]}"
 
 
+@pytest.mark.parametrize(
+    "gross, tax, health",
+    [
+        (5005, 501, 106),  # tax 500.5
+        (15000, 1500, 317),  # health fee 316.5
+    ],
+)
+def test_sale_rounds_half_up(app_ctx, client, gross, tax, health):
+    """A stored sale rounds .5 up; Python's round() would give 500 and 316."""
+    login(client)
+    uids = add_units(client, ["U-HALF-1"])
+
+    r = post_sale(client, unit_ids=uids, total_price=gross + 5000, deposit=5000)
+    assert r.status_code == 200, r.get_json()
+    row = fetch_sales(app_ctx)[0]
+    assert (row["commission"], row["tax"], row["health_fee"]) == (gross, tax, health)
+
+
 def test_commission_floor_12_11_percent(app_ctx, client):
     """Base 100000: deposit 87890 (12.11%) accepted, 87891 rejected with nothing stored."""
     login(client)
@@ -191,7 +209,9 @@ def test_deposit_borders(app_ctx, client):
     login(client)
     uids = add_units(client, ["U-DEP-1"])
 
-    assert post_sale(client, unit_ids=uids, total_price=50000, deposit=50001).status_code == 400
+    r_over = post_sale(client, unit_ids=uids, total_price=50000, deposit=50001)
+    assert r_over.status_code == 400
+    assert "保證金不可大於售價" in str(r_over.get_json())
     assert post_sale(client, unit_ids=uids, total_price=50000).status_code == 400
     assert (
         post_sale(client, unit_ids=uids, total_price=50000, deposit=10000, deposit_date="").status_code
